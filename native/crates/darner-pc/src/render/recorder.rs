@@ -605,6 +605,7 @@ struct Fixed {
     bounds: Option<[u32; 2]>,
     topology: Option<i32>,
     index: Option<(u64, u32, bool)>,
+    index_src: Option<(u64, u32, bool)>,
 }
 
 /// See the module.
@@ -635,6 +636,7 @@ pub(crate) struct Recorder {
     stamps: u64,
     fixed: Fixed,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
+    vertices_src: Vec<(u64, u32, u32)>,
     state: usize,
     targets: Targets,
     /// The targets bound in the list are the context's (views and depth's sampled byte).
@@ -718,6 +720,7 @@ impl Recorder {
             stamps: 0,
             fixed: Fixed::default(),
             vertices: Vec::new(),
+            vertices_src: Vec::new(),
             state: 0,
             targets_of: None,
             bound: Vec::new(),
@@ -851,6 +854,7 @@ impl Recorder {
         self.sets = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
+        self.vertices_src.clear();
         self.state = 0;
         self.targets_of = None;
         self.beside.clear();
@@ -1713,13 +1717,21 @@ impl Recorder {
     unsafe fn index_buffer(&mut self, list: &ID3D12GraphicsCommandList7, object: usize) {
         // SAFETY: the caller's: an index buffer object of the engine's, or none.
         unsafe {
-            let set = if object == 0 {
+            let src = if object == 0 {
                 (0, 0, false)
             } else {
                 let (address, count, stride) = (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff);
-                let address = self.r.space.title_address(address);
-                self.reach("indices", address, u64::from(count) * u64::from(stride));
-                (self.r.space.va(address), count * stride, stride == 4)
+                (self.r.space.title_address(address), count * stride, stride == 4)
+            };
+            if self.fixed.index_src == Some(src) {
+                return;
+            }
+            self.fixed.index_src = Some(src);
+            let set = if src.0 == 0 {
+                (0, 0, false)
+            } else {
+                self.reach("indices", src.0, u64::from(src.1));
+                (self.r.space.va(src.0), src.1, src.2)
             };
             if self.fixed.index != Some(set) {
                 self.fixed.index = Some(set);
@@ -1735,7 +1747,7 @@ impl Recorder {
 
     unsafe fn vertex_buffers(&mut self, list: &ID3D12GraphicsCommandList7) {
         let count = ctx!(self, at::VERTEX_COUNT, u32).min(16) as usize;
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 16];
+        let mut src = [(0u64, 0u32, 0u32); 16];
         let mut n = 0;
         for i in 0..count {
             let object: usize = ctx!(self, at::VERTEX + 8 * i);
@@ -1750,22 +1762,34 @@ impl Recorder {
                 unsafe { (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff) };
             let bytes = u64::from(stride) * u64::from(elements);
             let address = self.r.space.title_address(address) + offset;
-            self.reach("vertices", address, bytes.saturating_sub(offset).max(1));
-            views[n] = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: self.r.space.va(address),
-                SizeInBytes: bytes.saturating_sub(offset) as u32,
-                StrideInBytes: step,
-            };
+            src[n] = (address, bytes.saturating_sub(offset) as u32, step);
             n += 1;
         }
-        if self.vertices != views[..n] {
-            self.vertices.clear();
-            self.vertices.extend_from_slice(&views[..n]);
-            // (What lies in places behind them is not read.)
-            if n != 0 {
-                // SAFETY: views on our stack.
-                unsafe { list.IASetVertexBuffers(0, Some(&views[..n])) };
+        if self.vertices_src == src[..n] {
+            return;
+        }
+        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 16];
+        for k in 0..n {
+            if self.vertices_src.get(k) == Some(&src[k]) {
+                views[k] = self.vertices[k];
+            } else {
+                let (address, size, step) = src[k];
+                self.reach("vertices", address, u64::from(size).max(1));
+                views[k] = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: self.r.space.va(address),
+                    SizeInBytes: size,
+                    StrideInBytes: step,
+                };
             }
+        }
+        self.vertices_src.clear();
+        self.vertices_src.extend_from_slice(&src[..n]);
+        self.vertices.clear();
+        self.vertices.extend_from_slice(&views[..n]);
+        // (What lies in places behind them is not read.)
+        if n != 0 {
+            // SAFETY: views on our stack.
+            unsafe { list.IASetVertexBuffers(0, Some(&views[..n])) };
         }
     }
 

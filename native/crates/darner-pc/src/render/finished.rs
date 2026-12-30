@@ -17,7 +17,7 @@ const TAG: &[u8; 8] = b"HPCDONE2";
 /// Before, names were also written down where Windows had been told to keep nothing ([`super::driver::with_its_own`]).
 const BEFORE: &[u8; 8] = b"HPCDONE1";
 /// So those only count if Windows' file has at least so many bytes for each. (111,000 took 12,800 each.)
-const LEAST: u64 = 4096;
+pub(super) const LEAST: u64 = 4096;
 const EACH: usize = size_of::<Name>();
 
 /// See the module.

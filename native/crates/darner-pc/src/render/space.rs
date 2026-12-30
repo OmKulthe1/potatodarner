@@ -133,7 +133,7 @@ struct Heap {
 
 /// Empty heaps above the reserve, regardless of their age.
 fn excess_heaps_for(empty: usize, small: bool, short: bool) -> usize {
-    let keep = if short { 4 } else if small { 8 } else { SPARE };
+    let keep = if short { 4 } else if small { 24 } else { SPARE };
     empty.saturating_sub(keep)
 }
 
@@ -142,8 +142,15 @@ fn excess_heaps(empty: usize) -> usize {
     excess_heaps_for(empty, false, false)
 }
 
-fn low_for(small: bool) -> usize {
-    if small { (8 << 20) / GRANULE as usize } else { LOW }
+/// Pre-allocation floor in granules; always stays at or below the empty-heap reserve so `frame()` and `heaps_go()` never thrash.
+fn low_for(small: bool, short: bool) -> usize {
+    if short {
+        (1536 << 10) / GRANULE as usize
+    } else if small {
+        (12 << 20) / GRANULE as usize
+    } else {
+        LOW
+    }
 }
 
 fn tried_for(budget: u64, min_pair: u64) -> u64 {
@@ -1403,7 +1410,7 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let low = low_for(card::small_vram());
+            let low = low_for(card::small_vram(), card::short());
             let to_do = b.free.len() < low || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
@@ -1434,7 +1441,7 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let low = low_for(card::small_vram());
+                let low = low_for(card::small_vram(), card::short());
                 let (gone, more) = (self.past(&mut b), b.free.len() < low);
                 if more || !gone.is_empty() {
                     break (gone, more);
@@ -1558,6 +1565,9 @@ impl Space {
                     let tile = b.free.pop_first().ok_or("no tile")?;
                     b.heaps[tile.0 as usize].used += 1;
                     b.places.insert(g, tile);
+                    if b.free.len() < low_for(card::small_vram(), card::short()) && self.worker.load(Acquire) {
+                        self.called.notify_one();
+                    }
                 }
                 runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]);
                 if let Some(second) = &b.second {
@@ -1577,9 +1587,6 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < low_for(card::small_vram()) && self.worker.load(Acquire) {
-            self.called.notify_one();
-        }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
         self.counts.over_seams.fetch_add(over_seam.len() as u64, Relaxed);
         for g in fresh {
@@ -1984,6 +1991,10 @@ impl Space {
     /// # Safety
     /// `from` is readable for `len` bytes.
     pub(crate) unsafe fn write(&self, address: u64, from: *const u8, len: u64) -> Result<(), String> {
+        if !self.copies {
+            // SAFETY: caller's contract.
+            return unsafe { self.write_direct(address, from, len) };
+        }
         self.back(address, len)?;
         let arena = self.in_arena(address);
         let mut wrote_wc = false;
@@ -2028,6 +2039,82 @@ impl Space {
                 }
                 if let Some(p) = self.part(at / STEP) {
                     p.written[(at % STEP / GRANULE) as usize].fetch_add(1, Release);
+                }
+            }
+            done += n;
+        }
+        if wrote_wc {
+            super::cached::wc_fence();
+        }
+        if arena {
+            self.in_place(address, len);
+        }
+        self.counts.writes.fetch_add(1, Relaxed);
+        self.counts.written.fetch_add(len, Relaxed);
+        Ok(())
+    }
+
+    /// Single-pass ReBAR / GPU_UPLOAD write path avoiding redundant `backed`/`pointer`/`shown_at`/`part` lookups per granule.
+    ///
+    /// # Safety
+    /// `from` is readable for `len` bytes.
+    unsafe fn write_direct(&self, address: u64, from: *const u8, len: u64) -> Result<(), String> {
+        if !Self::holds(address, len) || len > STEP {
+            return self.back(address, len);
+        }
+        if len == 0 {
+            self.counts.writes.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+        let own_step = address / STEP;
+        let arena = self.in_arena(address);
+        let mut wrote_wc = false;
+        let mut done = 0u64;
+        while done < len {
+            let at = address + done;
+            let n = (GRANULE - at % GRANULE).min(len - done);
+            let step = at / STEP;
+            let idx = (at % STEP / GRANULE) as usize;
+            let mut p = self.part(step);
+            // Read `shown_at` before `granules` (both Acquire) to pair with `back_locked`'s Release order (`set_granule` then `shown_at = 0`).
+            let mut shown_word = p.map_or(0, |p| p.shown_at[idx].load(Acquire));
+            let mut base = p.map_or(0, |p| p.granules[idx].load(Acquire));
+            let need_seam = shown_word & BLOCK == 0 && step != own_step && p.is_none_or(|p| !p.also_before[idx].load(Acquire));
+            if (shown_word & BLOCK == 0 && base <= NO_ADDRESS) || need_seam {
+                // Ensure the full range (including any seam mapping into `own_step`) is backed.
+                self.back(address, len)?;
+                p = self.part(step);
+                shown_word = p.map_or(0, |p| p.shown_at[idx].load(Acquire));
+                base = p.map_or(0, |p| p.granules[idx].load(Acquire));
+            }
+            // SAFETY: `n` bytes stay in the granule; the source is the caller's.
+            let src = unsafe { from.add(done as usize) };
+            let block = shown_word & BLOCK;
+            let (to, is_shown) = if block != 0 {
+                let s = self.shown[usize::from(block) - 1].get().ok_or("a granule without memory")?;
+                if at + n > s.to {
+                    self.back(at, n)?;
+                    (self.pointer(at).ok_or("a granule without memory")?, self.shown_at(at / GRANULE) != 0)
+                } else {
+                    (at as *mut u8, true)
+                }
+            } else {
+                if base <= NO_ADDRESS {
+                    return Err("a granule without memory".into());
+                }
+                ((base + (at % GRANULE) as usize) as *mut u8, false)
+            };
+            if src != to {
+                if !arena && !is_shown {
+                    // SAFETY: as above; non-temporal streaming stores into write-combined GPU_UPLOAD VRAM, fenced once after the loop.
+                    unsafe { super::cached::send_wc_nofence(src, to, n as usize) };
+                    wrote_wc = true;
+                } else {
+                    // SAFETY: as above; what is not the same place does not overlap.
+                    unsafe { std::ptr::copy_nonoverlapping(src, to, n as usize) };
+                }
+                if let Some(p) = p {
+                    p.written[idx].fetch_add(1, Release);
                 }
             }
             done += n;
@@ -2245,6 +2332,9 @@ mod tests {
             // SAFETY: our own vector.
             unsafe { space.write(address, bytes.as_ptr(), bytes.len() as u64) }.expect("written");
         }
+        // Zero-length write succeeds without touching memory or faulting.
+        // SAFETY: zero bytes are read from `bytes`.
+        unsafe { space.write(places[0], all[0].as_ptr(), 0) }.expect("zero-length write");
         // The place behind the seam was written last, through the other window, and lies inside the one over it.
         let mut over = all[5].clone();
         over[49_152..].copy_from_slice(&all[6][..70_000 - 49_152]);
@@ -3227,9 +3317,15 @@ mod tests {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         assert_eq!(excess_heaps_for(48, false, false), 0);
-        assert_eq!(excess_heaps_for(48, true, false), 40);
+        assert_eq!(excess_heaps_for(48, true, false), 24);
         assert_eq!(excess_heaps_for(48, false, true), 44);
-        assert!(low_for(true) < low_for(false));
+        assert_eq!(excess_heaps_for(48, true, true), 44);
+        // `low_for` must never exceed the empty-heap reserve (otherwise `frame()` re-allocates heaps `heaps_go()` just freed).
+        let tiles_small = (HEAP_SMALL / GRANULE) as usize;
+        assert!(low_for(true, false) <= 24 * tiles_small);
+        assert!(low_for(true, true) < 4 * tiles_small);
+        assert!(low_for(false, true) < 4 * (HEAP / GRANULE) as usize);
+        assert!(low_for(true, false) < low_for(false, false));
         assert_eq!(tried_for(3584 * MIB, 220 * MIB), 3584 * MIB / 4);
         assert_eq!(tried_for(100 * MIB, 220 * MIB), 220 * MIB);
         assert_eq!(tried_for(16 * GIB, 220 * MIB), TRIED);

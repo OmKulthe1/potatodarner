@@ -514,10 +514,23 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
         std::thread::sleep(LOOK);
     };
     look(runs.far(sheet.far(), stopped.is_none()));
+    let compiled = runs.far(sheet.far(), stopped.is_none()).made;
     let names = sheet.names();
-    let freed = driver::forget(&names);
-    if freed > 0 {
-        tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
+    let d3ds = driver::Place::among(&names);
+    if driver::should_forget_cache(d3ds.as_ref().map(|p| p.bytes), compiled) {
+        let freed = driver::forget(&names);
+        if freed > 0 {
+            tracing::info!(
+                "PC renderer: {} MiB that the driver had kept of the same are deleted (D3DSCache holds {} MiB for {compiled} pipelines)",
+                freed >> 20,
+                d3ds.as_ref().map_or(0, |p| p.bytes >> 20)
+            );
+        }
+    } else if compiled > 0 {
+        tracing::info!(
+            "PC renderer: keeping the driver's own shader cache (Windows' D3DSCache holds {} KiB for {compiled} pipelines)",
+            d3ds.as_ref().map_or(0, |p| p.bytes >> 10)
+        );
     }
     match (sheet.whole.load(Acquire) != 0, ended.success() || stopped.is_some()) {
         (whole, true) => Ok((whole, names)),
@@ -548,6 +561,12 @@ impl Speed {
 
 // ---- The other process -------------------------------------------------------------------------------------------------------------------
 
+/// Automatic compiler thread count: caps at 8 on <= 16 GB RAM to avoid driver `0x8007000E` OOM during pre-compilation.
+fn auto_compile_threads(cores: usize, small_ram: bool) -> usize {
+    let usual = cores.saturating_sub(2).max(1);
+    if small_ram { usual.min(8) } else { usual }
+}
+
 /// Whether this process only compiles, and on how many threads.
 pub fn only_compiles() -> Option<usize> {
     let threads = std::env::var(COMPILES).ok()?;
@@ -556,7 +575,7 @@ pub fn only_compiles() -> Option<usize> {
     }
     match threads.trim().parse().ok()? {
         0 => None,
-        1 => Some(std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).max(1)),
+        1 => Some(auto_compile_threads(std::thread::available_parallelism().map_or(4, |n| n.get()), card::small_ram())),
         n => Some(n),
     }
 }

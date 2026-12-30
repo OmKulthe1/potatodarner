@@ -260,6 +260,11 @@ fn of_program(name: &str) -> Option<&str> {
     name.strip_prefix(r"NVIDIA\DXCache\")?.strip_suffix(".nvph").is_some_and(number).then_some(name)
 }
 
+/// Only delete the driver's own cache once Windows' D3DSCache actually holds enough bytes for the finished pipelines.
+pub(super) fn should_forget_cache(d3ds_bytes: Option<u64>, compiled: u32) -> bool {
+    compiled > 0 && d3ds_bytes.is_some_and(|bytes| bytes >= u64::from(compiled) * super::finished::LEAST)
+}
+
 /// Deletes what the driver kept by itself for a program that compiled everything and has ended: `names` as [`files`] said them there. How many
 /// bytes that were.
 pub(super) fn forget(names: &[String]) -> u64 {
@@ -283,6 +288,17 @@ fn forget_in(local: &Path, names: &[String]) -> u64 {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn should_forget_driver_cache_only_when_d3ds_holds_finished_pipelines() {
+        assert!(!should_forget_cache(Some(1 << 30), 0));
+        assert!(!should_forget_cache(None, 116_236));
+        assert!(!should_forget_cache(Some(0), 116_236));
+        assert!(!should_forget_cache(Some(110 << 10), 116_236));
+        assert!(!should_forget_cache(Some(116_236 * super::super::finished::LEAST - 1), 116_236));
+        assert!(should_forget_cache(Some(116_236 * super::super::finished::LEAST), 116_236));
+        assert!(should_forget_cache(Some(1 << 30), 116_236));
+    }
 
     #[test]
     fn what_the_driver_kept_for_one_program_goes_and_nothing_else() {

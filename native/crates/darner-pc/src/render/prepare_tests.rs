@@ -479,3 +479,12 @@ fn a_new_beginning_is_not_kept_from_looking() {
     assert!(std::env::var(ANEW).is_err());
     assert_eq!((not_now("later: 5 GB are free"), not_now("0"), not_now("")), (Some("5 GB are free"), None, None));
 }
+
+#[test]
+fn auto_compile_threads_caps_for_16gb_ram() {
+    assert_eq!(auto_compile_threads(16, false), 14);
+    assert_eq!(auto_compile_threads(16, true), 8);
+    assert_eq!(auto_compile_threads(8, true), 6);
+    assert_eq!(auto_compile_threads(2, true), 1);
+    assert_eq!(auto_compile_threads(1, false), 1);
+}

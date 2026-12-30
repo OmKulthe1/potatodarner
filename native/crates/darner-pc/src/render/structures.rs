@@ -4,6 +4,17 @@ use super::super::records;
 use super::*;
 use crate::system::pieces;
 
+/// Returns `true` when an oversized scratch `Bench` should shrink back to `floor` after consecutive small batches.
+fn should_shrink_bench(bytes: u64, floor: u64, small_streak: u8) -> bool {
+    if bytes >= floor.saturating_mul(4) {
+        small_streak >= 2
+    } else if bytes > floor {
+        small_streak >= 4
+    } else {
+        false
+    }
+}
+
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
 
@@ -527,7 +538,7 @@ impl Recorder {
                     b.small_streak = 0;
                 } else {
                     b.small_streak = b.small_streak.saturating_add(1);
-                    shrink_bench = b.small_streak >= 8;
+                    shrink_bench = should_shrink_bench(b.bytes, floor, b.small_streak);
                 }
             }
             b.peak_used = 0;
@@ -651,5 +662,15 @@ mod tests {
         assert_eq!(bench_floor_for(3584 << 20), 4 << 20);
         assert_eq!(bench_floor_for(8 << 30), 16 << 20);
         assert_eq!(bench_floor_for(12 << 30), 32 << 20);
+    }
+
+    #[test]
+    fn oversized_bench_shrinks_faster_for_large_bursts() {
+        let floor = 4 << 20;
+        assert!(!should_shrink_bench(floor, floor, 10));
+        assert!(!should_shrink_bench(2 * floor, floor, 3));
+        assert!(should_shrink_bench(2 * floor, floor, 4));
+        assert!(!should_shrink_bench(4 * floor, floor, 1));
+        assert!(should_shrink_bench(4 * floor, floor, 2));
     }
 }
