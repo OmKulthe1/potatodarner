@@ -39,8 +39,15 @@ pub(crate) mod core {
 pub(crate) mod gpu {
     use std::sync::atomic::Ordering::*;
 
+    /// Release version displayed in the PotatoDarner F1 settings menu and footer.
+    pub(crate) const RELEASE: &str = "v0.1.3";
+
     pub(crate) fn build_name() -> &'static str {
-        option_env!("DARNER_BUILD_ID").unwrap_or("dev")
+        static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        BUILD.get_or_init(|| {
+            let id = option_env!("DARNER_BUILD_ID").unwrap_or("dev");
+            format!("PotatoDarner {RELEASE} ({id}) · x64 · 4GB-opt")
+        })
     }
 
     /// The card traces no rays for this program, whatever the row says.

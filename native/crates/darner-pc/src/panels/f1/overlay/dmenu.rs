@@ -978,31 +978,36 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
     c.stroke_border(border(pct), box_h, theme::BORDER);
     c.shade((0.0, 0.0, p(w), p(4.0)), theme::PINK, theme::CYAN, 1.0, 1.0);
 
-    // Draw the four tapered wings in menu units so the logo scales with the text.
-    for (side, ink) in [(-1.0, theme::PINK), (1.0, theme::CYAN)] {
-        for i in 0..22 {
-            let d = i as f32;
-            let x = 48.0 + side * (3.0 + d);
-            let half = (d / 22.0 * std::f32::consts::PI).sin() * 3.5;
-            for y in [40.0 - d * 0.46, 42.0 + d * 0.21] {
-                c.shade((p(x), p(y - half), p(x + 1.2), p(y + half + 0.5)), ink, ink, 1.0, 1.0);
-            }
-        }
-    }
-    for i in 0..6 {
-        let y = 36.0 + i as f32 * 4.8;
-        c.round_rect((p(46.5), p(y), p(50.5), p(y + 4.0)), p(1.5), theme::PINK, theme::CYAN, 1.0, None);
-    }
+    // PotatoDarner emblem: rounded gold-to-teal badge with bold "PD" mark.
+    c.round_rect((p(24.0), p(25.0), p(62.0), p(63.0)), p(9.0), theme::PINK, theme::CYAN, 1.0, None);
+    c.round_rect((p(26.0), p(27.0), p(60.0), p(61.0)), p(7.0), theme::BG, theme::GRAPH_BG, 1.0, None);
+    c.text_mid(px(43.0), px(44.0), "PD", font(16.0, true), theme::PINK, true);
+    // Title + compact release version pill.
     c.text_mid(
-        px(84.0),
+        px(74.0),
         px(44.0),
         &v.title,
-        font(32.0, true),
+        font(30.0, true),
         theme::TEXT,
         false,
     );
-    // The search box right of the title: what was typed, or how to open it.
-    let title_end = px(84.0) + c.text_size(&v.title, font(32.0, true)).0;
+    let title_w = c.text_size(&v.title, font(30.0, true)).0;
+    let badge_face = font(12.0, true);
+    let badge_label = if v.build.contains("PotatoDarner ") {
+        v.build.split_whitespace().nth(1).unwrap_or(&v.build).to_owned()
+    } else {
+        v.build.clone()
+    };
+    let badge_w = c.text_width(&badge_label, badge_face) + px(14.0);
+    let bx0 = px(74.0) + title_w + px(10.0);
+    let (by0, by1) = (px(32.0), px(54.0));
+    if !g.dock {
+        c.round_rect((bx0 as f32, by0 as f32, (bx0 + badge_w) as f32, by1 as f32), p(11.0), theme::GRAPH_BG, theme::GRAPH_BG, 1.0, None);
+        c.round_rect((bx0 as f32, by0 as f32, (bx0 + badge_w) as f32, by1 as f32), p(11.0), theme::PINK, theme::CYAN, 0.9, Some(hair));
+        c.text_mid(bx0 + badge_w / 2, (by0 + by1) / 2, &badge_label, badge_face, theme::CYAN, true);
+    }
+    // The search box right of the title & badge: what was typed, or how to open it.
+    let title_end = if g.dock { px(74.0) + title_w } else { bx0 + badge_w };
     let (sx0, sx1, sy0, sy1) = if g.dock {
         // The column: the search under the title, across the column.
         (px(LIST_LEFT), px(w - LIST_LEFT), px(72.0), px(104.0))
@@ -1804,7 +1809,14 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
     // On a pad the link is View's: Expert mode.
     let link_hit = if v.tools_label == "Tools" { Hit::More } else { Hit::Expert };
     hits.shortcuts.push((link_hit,rect(w-144.0,g.foot_line,w-16.0,h)));
-    let note = cut(&mut c, &v.note, foot, px(w - 72.0) - link_w - px(24.0));
+    let build_face = font(12.0, false);
+    let build_w = if !g.dock && !v.build.is_empty() {
+        let bw = c.text_mid(px(w - 36.0) - link_w - px(24.0), px(g.foot_text), &v.build, build_face, theme::MUTED, true);
+        bw + px(24.0)
+    } else {
+        0
+    };
+    let note = cut(&mut c, &v.note, foot, (px(w - 72.0) - link_w - build_w - px(24.0)).max(0));
     c.text_mid(px(36.0), px(g.foot_text), &note, foot, theme::AMBER, false);
     }
 

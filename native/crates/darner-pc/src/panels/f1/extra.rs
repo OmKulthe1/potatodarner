@@ -206,6 +206,7 @@ const STRENGTH_STEPS: &[(&str, &str)] = &[("5", "5%"), ("1", "1%"), ("2", "2%"),
 /// frames to the best picture.
 const PICTURE_PRESETS: &[(&str, &str)] = &[
     ("custom", "look.start.picture_preset.custom"),
+    ("4gb", "look.start.picture_preset.4gb"),
     ("ultra", "look.start.picture_preset.ultra"),
     ("low", "look.start.picture_preset.low"),
     ("medium", "look.start.picture_preset.medium"),

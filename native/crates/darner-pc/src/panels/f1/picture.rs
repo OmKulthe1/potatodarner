@@ -25,6 +25,90 @@ use super::menu;
 /// The PRESETS row's key, a `STARTS` entry.
 pub(super) const PRESET: &str = "picture_preset";
 
+/// The preset key for the tuned 4 GB VRAM preset (includes engine tweaks).
+const FOUR_GB: &str = "4gb";
+
+/// Full settings applied by the `4gb` ("4GB settings") preset, matching the tuned
+/// 4 GB VRAM profile (picture, upscaler, ray tracing, world density, and engine tweaks).
+const FOUR_GB_SETS: &[Set] = &[
+    Set::Console(true),
+    // [picture]
+    Set::Opt("resolution", "1280x720"),
+    Set::Opt("upscaler", "dlss"),
+    Set::Opt("upscaler_mode", "native"),
+    Set::Opt("upscaler_sharpening", "0.2"),
+    Set::Opt("frame_generation", "2x"),
+    Set::Opt("frame_generator", "xess"),
+    Set::Opt("reflex", "on"),
+    Set::Opt("nvapi_cvv", "on"),
+    Set::Opt("texture_detail", "2 levels down"),
+    Set::Opt("ray_reconstruction", "off"),
+    Set::Opt("neural_rendering", "off"),
+    Set::Opt("draw_distance", "50%"),
+    Set::Opt("crowd_density", "50%"),
+    Set::Opt("traffic_density", "50%"),
+    Set::Opt("car_detail_distance", "50%"),
+    // Start / lighting / RT switches
+    Set::Start("DARNER_MENU_RT", "hardware"),
+    Set::Start("DARNER_DISTANT_RT_SHADOWS", "0"),
+    Set::Start("DARNER_WATER_LIGHT", "0"),
+    Set::Start("DARNER_LEAVE_OUT", ""),
+    Set::Start("DARNER_AMBIENT_AIR", "0.5"),
+    Set::Start("DARNER_WEATHER", "rain"),
+    Set::Start("DARNER_SKIP_BINK", "1"),
+    // [untested] engine tweaks
+    Set::Opt("directional_shadow_quality", "low"),
+    Set::Opt("global_illumination_quality", "medium"),
+    Set::Opt("lighting_quality", "low"),
+    Set::Opt("mirror_quality", "medium"),
+    Set::Opt("particle_quality", "low"),
+    Set::Opt("reflection_quality", "low"),
+    Set::Opt("subsurface_scatter_quality", "medium"),
+    Set::Opt("texture_quality", "low"),
+    Set::Opt("volumetrics_quality", "low"),
+    Set::Opt("volumetrics_lighting_quality", "low"),
+    Set::Opt("volumetrics_raymarch_quality", "low"),
+    Set::Opt("water_quality", "medium"),
+    Set::Opt("water_lighting_quality", "medium"),
+    Set::Opt("water_reflection_res_x", "256"),
+    Set::Opt("water_reflection_res_y", "128"),
+    Set::Opt("water_reflection_ssr", "on"),
+    Set::Opt("water_simulation_quality", "medium"),
+    Set::Opt("water_surface_wave_sim_quality", "medium"),
+    Set::Opt("alpha_transmission", "medium"),
+    Set::Opt("decal_quality", "low"),
+    Set::Opt("decoration_texture_shift", "1"),
+    Set::Opt("deepsurface_quality", "low"),
+    Set::Opt("grass_lod", "0.5"),
+    Set::Opt("object_detail_distance", "0.5"),
+    Set::Opt("texture_distance_all", "0.5"),
+    Set::Opt("texture_distance_low_mat", "0.5"),
+    Set::Opt("texture_distance_buildings", "0.5"),
+    Set::Opt("texture_distance_objects", "0.5"),
+    Set::Opt("texture_distance_hd_models", "0.5"),
+    Set::Opt("texture_distance_lone_hd", "0.5"),
+    Set::Opt("texture_distance_distant", "1"),
+    Set::Opt("texture_distance_far_1", "2"),
+    Set::Opt("texture_distance_far_2", "4"),
+    Set::Opt("texture_distance_far_3", "8"),
+    Set::Opt("texture_distance_far_4", "16"),
+    Set::Opt("small_cull_threshold", "1"),
+    Set::Opt("people_texture_limit", "medium"),
+    Set::Opt("people_props_texture_limit", "low"),
+    Set::Opt("rt_dynamic_shadows", "off"),
+    Set::Opt("shadow_particle_shadows", "off"),
+    Set::Opt("shadow_soft_shadows", "low"),
+    Set::Opt("vehicle_hd_count", "0"),
+];
+
+/// Returns the list of `Set` actions for a named preset (`"4gb"` or one of `PRESETS`).
+fn preset_sets(name: &str) -> Option<Vec<Set>> {
+    if name == FOUR_GB {
+        return Some(FOUR_GB_SETS.to_vec());
+    }
+    PRESETS.iter().find(|(n, _)| *n == name).map(|(_, p)| p.sets())
+}
+
 /// The presets in the row's order (after CUSTOM), from the most frames to
 /// the best picture, as Darner's `PRESETS`: console, Series X resolution,
 /// Series S scene height, DLSS mode, ray tracing, light estimate,
@@ -186,10 +270,10 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         return p;
     }
     let kept = extra::current(s, i);
-    let Some((_, preset)) = STARTS[i].values.get(kept).and_then(|(v, _)| PRESETS.iter().find(|(n, _)| n == v)) else {
+    let Some(sets) = STARTS[i].values.get(kept).and_then(|(v, _)| preset_sets(v)) else {
         return 0;
     };
-    if preset.sets().iter().all(|set| holds(s, set) != Some(false)) { kept } else { 0 }
+    if sets.iter().all(|set| holds(s, set) != Some(false)) { kept } else { 0 }
 }
 
 /// Whether start row `i` is PRESETS.
@@ -211,10 +295,10 @@ pub(super) fn apply_preset(s: &mut State, i: usize, at: usize) {
     set_pending(None);
     let Some(&(name, _)) = STARTS[i].values.get(at) else { return };
     extra::set(s, i, at);
-    let Some((_, preset)) = PRESETS.iter().find(|(n, _)| *n == name) else {
+    let Some(sets) = preset_sets(name) else {
         return;
     };
-    for set in preset.sets() {
+    for set in sets {
         apply(s, &set);
     }
     tracing::info!("settings       menu: preset {name} applied");
@@ -266,4 +350,32 @@ pub(super) fn value_name(key: &str, value: &str, name: &'static str) -> String {
         };
     }
     extra::name(name).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_gb_preset_includes_graphics_and_engine_tweaks() {
+        let sets = preset_sets(FOUR_GB).expect("4gb preset exists");
+        assert!(sets.contains(&Set::Console(true)));
+        assert!(sets.contains(&Set::Opt("resolution", "1280x720")));
+        assert!(sets.contains(&Set::Opt("upscaler", "dlss")));
+        assert!(sets.contains(&Set::Opt("upscaler_mode", "native")));
+        assert!(sets.contains(&Set::Opt("texture_detail", "2 levels down")));
+        assert!(sets.contains(&Set::Opt("draw_distance", "50%")));
+        assert!(sets.contains(&Set::Opt("crowd_density", "50%")));
+        assert!(sets.contains(&Set::Opt("traffic_density", "50%")));
+        assert!(sets.contains(&Set::Opt("directional_shadow_quality", "low")));
+        assert!(sets.contains(&Set::Opt("volumetrics_raymarch_quality", "low")));
+        assert!(sets.contains(&Set::Opt("water_reflection_res_x", "256")));
+        assert!(sets.contains(&Set::Opt("rt_dynamic_shadows", "off")));
+        assert!(sets.contains(&Set::Opt("vehicle_hd_count", "0")));
+        assert!(sets.contains(&Set::Start("DARNER_MENU_RT", "hardware")));
+        assert!(sets.contains(&Set::Start("DARNER_DISTANT_RT_SHADOWS", "0")));
+        assert!(sets.contains(&Set::Start("DARNER_WATER_LIGHT", "0")));
+        assert!(sets.contains(&Set::Start("DARNER_AMBIENT_AIR", "0.5")));
+        assert!(preset_sets("custom").is_none());
+    }
 }
