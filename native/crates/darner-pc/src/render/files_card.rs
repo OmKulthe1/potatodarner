@@ -40,9 +40,9 @@ fn heap_sizes(budget: u64) -> [u64; 2] {
 }
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
-/// Textures that move at a time, and their bytes; the same when the card is short of memory. (The next go as soon as the card is through with those.
-/// What the engine stands still for waits behind them: 256 with 48 MiB at a time were ten milliseconds of it.)
-const MOVES: [(usize, u64); 2] = [(48, 8 << 20), (96, 16 << 20)];
+/// Textures that move at a time, and their bytes; kept equal when the card is short of memory so compaction does not starve
+/// streaming uploads or flood `CreatePlacedResource2` on 4 GB cards. (What the engine stands still for waits behind them.)
+const MOVES: [(usize, u64); 2] = [(48, 8 << 20), (48, 8 << 20)];
 /// A heap that is not empty after so long is used again, and left alone for a while.
 const STUBBORN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(20);
@@ -163,6 +163,24 @@ impl Stretches {
 /// Search order for `Card::take`: try L0 sysmem first when draining/spilling over budget so closing DEFAULT heaps do not bounce.
 fn take_order(prefer_beside: bool, full: bool) -> [bool; 2] {
     if prefer_beside && full { [true, false] } else { [false, true] }
+}
+
+/// Whether `Worker::moves` should prefer L0 sysmem for a moved texture so `beside -> beside` compaction cannot bounce back to VRAM while over budget.
+fn should_prefer_beside(relocating_from_strayed: bool, left: i64) -> bool {
+    !relocating_from_strayed && left < 0
+}
+
+/// Maximum `used` bytes allowed when compacting a sparse L0 (`beside`) heap into other L0 heaps (`None`: skip).
+/// Tiny `kind 0` slabs hold hundreds of small textures, so demand higher slack and <= 25% fill (3:1 reclaim ratio) to avoid move storms.
+fn beside_compact_max_used(kind: usize, closing_b: usize, free_b: u64, all_b: u64, heap: u64) -> Option<u64> {
+    if closing_b != 0 || free_b < all_b / 3 {
+        return None;
+    }
+    if kind == 0 {
+        (free_b >= 6 * heap).then_some(heap / 4)
+    } else {
+        (free_b >= 4 * heap).then_some(heap / 3)
+    }
 }
 
 /// Maximum `used` bytes allowed when picking a `DEFAULT -> DEFAULT` heap to compact (`None`: skip compaction this tick).
@@ -339,6 +357,11 @@ impl Tex {
             return 0;
         }
         if let Stand::There(m) = &*lock(&self.made) { m.place.bytes } else { 0 }
+    }
+
+    /// Whether the texture currently lives in L0 system memory (`beside` the card) rather than `DEFAULT` VRAM.
+    pub(super) fn is_beside(&self) -> bool {
+        if let Stand::There(m) = &*lock(&self.made) { m.beside } else { false }
     }
 
     /// (`since`: in a heap that is no older; `prefer_beside`: try L0 sysmem before DEFAULT when over budget.)
@@ -904,15 +927,15 @@ impl Card {
                     continue;
                 }
             }
-            // Also compact sparse L0 (`beside`) heaps into other L0 heaps so 30-36% RAM/commit slack is reclaimed.
+            // Compact only genuinely sparse L0 (`beside`) heaps so reclaiming RAM does not trigger small-texture move storms.
             let (mut all_b, mut free_b, mut closing_b) = (0u64, 0u64, 0usize);
             for h in heaps.iter().flatten().filter(|h| h.beside) {
                 closing_b += usize::from(h.closing.is_some());
                 all_b += h.bytes;
                 free_b += h.bytes - h.used;
             }
-            if closing_b == 0 && free_b >= 3 * self.heap[kind] && free_b >= all_b / 4 {
-                let fits_b = |h: &Heap| h.used <= h.bytes / 2 && h.used + h.used / 4 <= free_b - (h.bytes - h.used);
+            if let Some(max_used) = beside_compact_max_used(kind, closing_b, free_b, all_b, self.heap[kind]) {
+                let fits_b = |h: &Heap| h.bytes == self.heap[kind] && h.used <= max_used && h.used + h.used / 4 <= free_b - (h.bytes - h.used);
                 if let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside && fits_b(h) && rested(h)).min_by_key(|h| h.used) {
                     h.closing = Some(Instant::now());
                     moves.extend(h.of.values().cloned());
@@ -1758,12 +1781,15 @@ impl Worker {
         let (mut moves, mut held) = (Vec::with_capacity(some.len()), Vec::with_capacity(some.len()));
         for t in some {
             if let Some(old) = t.there() {
-                let prefer_beside = since.is_none() && !old.beside && card.left.load(Relaxed) < 0;
+                let prefer_beside = should_prefer_beside(since.is_some(), card.left.load(Relaxed));
                 if let Some(new) = t.make(since, prefer_beside) {
                     held.push(old);
                     moves.push((t, new));
                 }
             }
+        }
+        if moves.is_empty() {
+            return;
         }
         // SAFETY: two textures of one description each; both are held until the list has run.
         let copies = |list: &ID3D12GraphicsCommandList7| held.iter().zip(&moves).for_each(|(old, (_, new))| unsafe { list.CopyResource(&new.resource, &old.resource) });
@@ -2543,5 +2569,25 @@ mod tests {
         assert_eq!(compact_max_used(0, 0, true, 128 << 20, 32 << 20, 16 << 20), Some(12 << 20));
         assert_eq!(compact_max_used(0, 3, true, 128 << 20, 32 << 20, 16 << 20), None);
         assert_eq!(compact_max_used(0, 1, false, 128 << 20, 32 << 20, 16 << 20), None);
+    }
+
+    #[test]
+    fn beside_compaction_avoids_churn_on_tiny_and_half_full_slabs() {
+        const MIB: u64 = 1 << 20;
+        // Small `kind 0` (2 MiB) slabs require 6x heap slack, >= 1/3 free, and <= 25% fill.
+        assert_eq!(beside_compact_max_used(0, 0, 6 * MIB, 24 * MIB, 2 * MIB), None);
+        assert_eq!(beside_compact_max_used(0, 0, 12 * MIB, 40 * MIB, 2 * MIB), None);
+        assert_eq!(beside_compact_max_used(0, 1, 16 * MIB, 32 * MIB, 2 * MIB), None);
+        assert_eq!(beside_compact_max_used(0, 0, 12 * MIB, 36 * MIB, 2 * MIB), Some(512 << 10));
+        // Large `kind 1` (16 MiB) slabs require 4x heap slack, >= 1/3 free, and <= 33% fill.
+        assert_eq!(beside_compact_max_used(1, 0, 48 * MIB, 144 * MIB, 16 * MIB), None);
+        assert_eq!(beside_compact_max_used(1, 0, 64 * MIB, 224 * MIB, 16 * MIB), None);
+        assert_eq!(beside_compact_max_used(1, 0, 64 * MIB, 192 * MIB, 16 * MIB), Some((16 * MIB) / 3));
+        // Moving while over budget prefers L0 regardless of current placement, unless fetching back from strayed VRAM.
+        assert!(should_prefer_beside(false, -1));
+        assert!(!should_prefer_beside(true, -1));
+        assert!(!should_prefer_beside(false, 0));
+        // Low-VRAM move batch must not double above normal batch limits.
+        assert_eq!(MOVES[1], MOVES[0]);
     }
 }

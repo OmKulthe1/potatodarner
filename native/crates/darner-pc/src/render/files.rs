@@ -1827,6 +1827,11 @@ impl Files {
                 drop(released.drain(..));
                 self.card.snapshot_trim();
             }
+            // Do not capture RAM->RAM snapshots for textures already residing in L0 system memory.
+            if tex.is_beside() {
+                books.store.host.skip();
+                continue;
+            }
             let held = tex.bytes();
             if held == 0 {
                 books.store.host.skip();

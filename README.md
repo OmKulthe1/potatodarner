@@ -4,6 +4,21 @@ PotatoDarner is a **fork of [Darner](https://git.gtahub.st/TrustNo1/Darner)** �
 
 **This repository contains no game files, code, assets, or proprietary SDK binaries.** PotatoDarner is not affiliated with, endorsed by, or sponsored by any publisher, console maker, or GPU vendor. You must supply your own lawfully obtained copy of any supported title. PotatoDarner does not provide or authorize access to copyrighted content.
 
+## Current Performance (Tested On)
+
+| Component | Spec |
+|---|---|
+| **CPU** | AMD Ryzen 7 6800H (16 threads, 3194 MHz) |
+| **GPU** | NVIDIA GeForce RTX 3050 Ti Laptop GPU (4 GB / `3,962 MiB`, DXGI budget `~3,682 MiB`, driver `32.0.16.1088`) |
+| **RAM** | 16 GB (`15.2 GiB` usable, 2× DDR5-4800 MT/s) |
+| **OS** | Windows 11 (build `26300`) |
+
+**Measured in `v0.1.2` (`1920×1080` output, DLSS Balanced `0.580` / `1112×624 → 1080p`, `series-s`):**
+- **Frame rate:** `15.0–17.8 fps` real (`56.2–66.5 ms/frame`, `6,573–7,842` draws/frame), **`28–36 fps` with XeSS FG 2×**.
+- **Driver cache fix verified:** after running **F1 → Shaders → Preload shaders** once, `NVIDIA\DXCache` is preserved and background driver CPU dropped from `3,531–4,522 ms/s` down to **`12.2–280.7 ms/s`**.
+- **CPU recording tail:** `19.8–21.3 ms` median (`lighting` improved to `16.6–22.0 ms`).
+- **Stability:** zero crashes, zero `ERROR` logs, zero `0x887A0005` / `0x8007000E` errors.
+
 ## Compatibility with Existing Darner Installs
 
 PotatoDarner intentionally keeps existing user data, caches, and configuration paths unchanged so upgrading from Darner is seamless:
