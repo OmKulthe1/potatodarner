@@ -1,0 +1,12 @@
+/target
+/native/target
+/nvidia-sdk
+/amd-fidelityfx
+/intel-xess
+/tools/bench-kit/save
+**/*.rs.bk
+*.exe
+*.dll
+*.pdb
+*.zip
+

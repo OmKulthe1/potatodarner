@@ -1,0 +1,111 @@
+# PotatoDarner
+
+PotatoDarner is a **fork of [Darner](https://git.gtahub.st/TrustNo1/Darner)** — an independent, universal compatibility layer that builds and runs Xbox Series software as a native Windows x64 program from files you supply. The title's own x86-64 code and shaders are translated and mapped onto native Windows APIs and Direct3D 12, with low-VRAM and low-RAM optimizations enabled automatically for constrained PCs (including 4 GB VRAM GPUs and 16 GB system RAM).
+
+**This repository contains no game files, code, assets, or proprietary SDK binaries.** PotatoDarner is not affiliated with, endorsed by, or sponsored by any publisher, console maker, or GPU vendor. You must supply your own lawfully obtained copy of any supported title. PotatoDarner does not provide or authorize access to copyrighted content.
+
+## Compatibility with Existing Darner Installs
+
+PotatoDarner intentionally keeps existing user data, caches, and configuration paths unchanged so upgrading from Darner is seamless:
+
+- **Saves and settings:** `%LOCALAPPDATA%\darner\data`
+- **Shader and pipeline caches:** `%LOCALAPPDATA%\darner\cache-next` (legacy caches in `%LOCALAPPDATA%\darner\cache` remain untouched)
+- **Environment variables:** all existing `DARNER_*` switches continue to work as before (see [docs/environment-variables.md](docs/environment-variables.md))
+- **Driver profile:** the existing `"Darner (shader heap)"` NVIDIA profile is preserved and extended to cover `potatodarner.exe` and `potatodarner-native.exe`
+- **Executables & runtime library:** `potatodarner.exe` (launcher), `potatodarner-native.exe` (program builder), and `potatodarner_native.dll` (`potatodarner_start`)
+
+## Optimizations Implemented in This Fork
+
+All low-memory optimizations scale automatically from detected GPU VRAM budget and system RAM — **no new environment variables are required**. Platform-specific safeguards (Wine `keep_heaps`, AMD RDNA2 ray-tracing batch barriers, and native per-adapter/per-driver PSO blob scoping) are preserved.
+
+### 1. Automatic Low-VRAM & Low-RAM Detection
+- Detects constrained GPUs (`small_vram()` under 5 GiB effective DXGI budget) and systems (`small_ram()` under 20 GiB RAM) with dynamic `effective_budget()`, `short_for()`, `reserve_for()`, and `comfort_for()` thresholds (`card.rs`).
+- Scales heap granularities, pool reserves, stale-resource thresholds, sampler defaults, and compile-worker counts automatically.
+
+### 2. VRAM Budget, Spill, Residency & Compaction
+- **Automatic `BESIDE` spill routing** (`limit.rs`): enables spill backing automatically on `< 5 GiB` GPUs with a `192 MiB` free-headroom floor and commit-aware L0 spill gating (`ordinary_has_for()`).
+- **Tighter heap & table sizing**: shrinks `files_card.rs` heap steps (`2–16 MiB`), `space.rs` sub-allocations (`512 KiB`), `field.rs` ray-pool blocks (`512 KiB` / `256 KiB`, unpinned), `views.rs` lazy `4 MiB` chunked descriptor copies, and `pool.rs` / `start.rs` table allocations (`16 MiB` + `4 MiB` extra).
+- **Active compaction & idle buffer draining** (`files_card.rs`): `beside -> beside` compaction, `take_order`, `prefer_beside`, `compact_max_used`, per-chunk idle timestamps draining unused row buffers, and `Back::Moving` cancellation when free room tightens.
+- **Reduced host & GPU duplication**: eliminates non-ReBAR double-RAM allocations, batches write-combined writes (`send_wc_nofence` + single trailing `wc_fence`), zeroes retained upload-chunk cache under VRAM pressure (`transfer.rs`), lowers `WAITING_SMALL` (`64 MiB`), tightens `stale.rs` eviction intervals, and adds `250 ms → 4 s` exponential backoff on repeatedly churned streamed view slots (`views.rs`).
+- **System memory & streaming** (`system/{memory,streamed,reads,store,streams,files}.rs`, `darner-sound`): reduces allocation churn and downgrades benign optional-folder misses from `ERROR` to debug logs.
+
+### 3. Lazy Per-Plane Depth Twins
+- Allocates unordered-access twin resources for depth/stencil textures **lazily per plane** on first UAV view instead of eagerly allocating both planes at texture creation (`textures.rs`, `views.rs`).
+- Snapshots `Gone::bytes` at retirement so concurrent twin creation cannot underflow waiting-byte counters, drops the `unborn` lock before D3D12 resource creation, tracks `handed_twins` + `waiting_twins` (`sync_twins()` on `emit()`), preserves twin handles across coalesced layout transitions, and clears `waiting_twins` on list exit so unhanded planes are never transitioned or copied back.
+
+### 4. Ray Tracing & Acceleration Structure (BLAS) Optimizations
+- **Smaller VA & metadata footprint** (`rays.rs`, `hooks_rays.rs`): shrinks ray VA span on `< 5 GiB` GPUs (`512 MiB`, cutting `places` from `32 MiB` to `8 MiB`) and caps RT materials at `8,192` on constrained profiles.
+- **Capped persistent unpacked-index cache** (`rays.rs`, `structures.rs`): caches unpacked triangle indices for `ALLOW_UPDATE` BLASes inside `Rays::pool` (capped at `8 MiB` on `< 5 GiB`, `32 MiB` under `10 GiB`, `64 MiB` otherwise; `cap / 4` per-BLAS ceiling, skipped while `card::short()`, frame-delayed release). Populates on the **first update** so one-shot meshes consume zero cache budget, transfers entries across BLAS compaction, and includes index address and winding bit in `Inputs::sum()` to prevent stale hits.
+- **Adaptive scratch `Bench` management** (`structures.rs`): scales scratch floor to `4 / 16 / 32 MiB`, releases idle buffers after 60 frames, and shrinks spike-grown buffers back to floor after 8 consecutive small batches when VRAM is short.
+- **Lower CPU/barrier overhead**: inlined `Run.words: [u32; 24]` and removed redundant double barriers after `barrier_after_build` / `barrier_after_copy`.
+
+### 5. Enhanced Barriers, Copy Paths & GPU Synchronization
+- **Barrier coalescing & visibility** (`layouts.rs`, `recorder.rs`): `mark_wrote` prevents `rows_in_place` self-re-enqueue loops; per-batch `coalesce_changes` merges contiguous mips/slices/planes with reused scratch `Vec`s; `leaves_written` skips redundant global `SYNC_ALL` barriers on non-twin UAV transitions; `rays.rs` narrows unpack/build/UAV/copy barriers.
+- **Copy & upload efficiency** (`buffers.rs`, `cached.rs`, `files.rs`, `transfer.rs`, `submit.rs`):
+  - Batched command-list returns (`give_back_batch`).
+  - 8-way sharded `cached.rs` blocks with a single `_mm_mfence()` per sweep.
+  - Syscall-free `buffers::readable()` fast path over permanently committed `pieces::around(...)` ranges, canonicalized `INSIDE` skip for shown-in-place buffers (avoiding redundant copies and inflated copied-byte counters), and bounded diagnostic counters for unlock range analysis.
+  - 1-byte probe before expanding `files::COPY` past `8 MiB` and self-healing `p.left` recovery.
+  - Deduplicated in-place row write tracking by address (`textures.rs`) and stack-allocated clear targets (`transfer.rs`).
+
+### 6. Pipeline Cache, CPU Threading, Upscaling & UI
+- **PSO cache stability** (`pipelines.rs`, `host_cache.rs`, `start.rs`): commit-only `ram_pressured()` check with a `2,560`-pipeline eviction floor on `< 20 GiB` RAM systems to prevent thrashing, `2 GiB` host-cache reserve, and scaled compile thread counts (`4 / 6 / 8`).
+- **Scheduler & recording efficiency** (`order.rs`, `jobs.rs`, `recorder.rs`, `ahead.rs`): caps elevated worker priority at `THREAD_PRIORITY_HIGHEST` (preventing starvation of driver/audio/frame-pacing threads), limits background lookahead concurrency to `4`, defers `self.list()` lookup below `graphics_program(bits)` in `draw()`, removes `ahead.rs` O(N²) scans, and eliminates redundant clones in `layouts.rs`.
+- **Upscaling & sampler defaults** (`dlss.rs`, `samplers.rs`): defaults to `PRESET_K` / `UltraQuality` support and `8×` anisotropic filtering on `< 5 GiB` VRAM GPUs.
+- **Presentation & overlay responsiveness** (`screen.rs`, `pause.rs`): non-blocking `try_lock()` in `Screen::line()`, explicit release of upscaler/frame-generation/`plain` surfaces before `ResizeBuffers`, and hoisted widget-tree scanning (`4 → 1` walks) in `achievements/pause.rs`.
+
+## Documentation
+
+| Guide | What it covers |
+|---|---|
+| [Setup and save migration](docs/setup-and-quickstart.md) | Folder layout, `nv-profile`, `series-s` / `series-x`, laptop GPU choice, save transfers |
+| [Troubleshooting](docs/troubleshooting-and-crashes.md) | Exit codes and crash offsets |
+| [Controls and input](docs/controls-and-input.md) | Mouse and keyboard, DualSense, `controls.ini`, `mods\` |
+| [Achievements](docs/achievements.md) | Unlock notices, pause-menu entries, saved progress |
+| [FAQ](docs/faq.md) | Common questions |
+| [Switches](docs/environment-variables.md) | Every command and `DARNER_*` switch |
+
+## Building from Source
+
+Requirements: Windows 10/11 x64, Rust via rustup (matching `rust-toolchain.toml`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+
+**Always use `--release` for playable performance** (enables Fat LTO and full optimizations across crates). Build `native/` first, then point `DARNER_NATIVE_DIR` at its release output:
+
+```powershell
+cd native
+cargo build --release --locked -p potatodarner-native --target x86_64-pc-windows-msvc
+cd ..
+$env:DARNER_NATIVE_DIR = "$PWD\native\target\x86_64-pc-windows-msvc\release"
+cargo build --release --locked -p potatodarner
+```
+
+This produces:
+- `target\release\potatodarner.exe` (launcher)
+- `native\target\x86_64-pc-windows-msvc\release\potatodarner-native.exe` (program builder, embedded into `potatodarner.exe`)
+- `native\target\x86_64-pc-windows-msvc\release\potatodarner_native.dll` (runtime library, embedded into `potatodarner.exe`)
+
+Without `DARNER_NATIVE_DIR`, `potatodarner.exe` still builds for CLI/inspection commands but reports that it was built without the native Windows runtime.
+
+### Optional Runtime Components
+
+Redistributable SDK binaries are **not** included in this repository. Place them beside `potatodarner.exe` (or fetch them via CLI commands):
+
+| Component | Location / Env Var | Notes |
+|---|---|---|
+| Direct3D 12 Agility SDK | `D3D12\D3D12Core.dll` beside `potatodarner.exe` | From `Microsoft.Direct3D.D3D12` 1.620.2 (`build\native\bin\x64\`). |
+| DLSS / Streamline | `DARNER_DLSS_PATH` or `dlss\` beside `potatodarner.exe` | Run `potatodarner get-dlss` or copy your own files. |
+| AMD FSR | `DARNER_FSR_PATH` or `fsr\` beside `potatodarner.exe` | Run `potatodarner get-fsr` or copy your own files. |
+| Intel XeSS FG | `intel-xess\` beside `potatodarner.exe` | Run `potatodarner get-xess` or copy your own files. |
+| SDL3 (optional pads) | `DARNER_SDL_PATH` or `SDL3.dll` beside `potatodarner.exe` | Optional for generic/Switch Pro controllers. |
+
+`potatodarner.exe` requires the [Visual C++ 2015–2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+
+### Launch Example
+
+```powershell
+& .\target\release\potatodarner.exe run "C:\path\to\title.exe" --execute --console series-s
+```
+
+## License and Credits
+
+PotatoDarner is a fork of [Darner](https://git.gtahub.st/TrustNo1/Darner) and is licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)). Upstream projects and contributors are credited in [NOTICE.md](NOTICE.md) and [CREDITS.md](CREDITS.md).
