@@ -43,17 +43,12 @@ PotatoDarner intentionally keeps existing user data, caches, and configuration p
 2. Replace `potatodarner.exe` with the new release. On startup, `potatodarner.exe` checks BLAKE3 hashes and automatically updates `native\potatodarner-native.exe` and `native\potatodarner_native.dll` when they differ.
    - Your existing saves, settings (`%LOCALAPPDATA%\darner\data`), and caches (`%LOCALAPPDATA%\darner\cache-next`) are kept automatically.
    - *Manual fallback:* if you copied standalone `potatodarner-native.exe` or `potatodarner_native.dll` yourself, copy the matching release versions into `<title-folder>\native\`.
-3. **One-time driver cache rebuild when upgrading to `v0.1.1` (NVIDIA):** run once with `DARNER_PC_RENDER_AGAIN=look` so shader pre-compilation populates and preserves `NVIDIA\DXCache`:
-   ```powershell
-   $env:DARNER_PC_RENDER_AGAIN = "look"
-   & "C:\path\to\title-folder\potatodarner.exe"
-   ```
-   After that session finishes, launch normally without the variable. *(If skipped, the driver may keep compiling pipelines on background threads during play.)*
+3. **One-time driver cache rebuild when upgrading to `v0.1.1` (NVIDIA):** Launch the program and click **F1 → Shaders → Preload shaders** once. It restarts and runs shader pre-compilation so `NVIDIA\DXCache` is populated and preserved. *(If skipped, the driver may keep compiling pipelines on background threads during play.)*
 
 ### Quick Verification
 Check the newest log in `%LOCALAPPDATA%\darner\logs\`:
 - `potatodarner.exe` is running from the title folder and `native\` has updated `potatodarner-native.exe` and `potatodarner_native.dll`.
-- After running `DARNER_PC_RENDER_AGAIN=look` once, a matching `*-pipelines.log` appears in `%LOCALAPPDATA%\darner\logs\`.
+- After clicking **F1 → Shaders → Preload shaders** once, a matching `*-pipelines.log` appears in `%LOCALAPPDATA%\darner\logs\`.
 
 ## Optimizations Implemented in This Fork
 
