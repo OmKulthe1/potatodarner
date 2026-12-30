@@ -12,7 +12,48 @@ PotatoDarner intentionally keeps existing user data, caches, and configuration p
 - **Shader and pipeline caches:** `%LOCALAPPDATA%\darner\cache-next` (legacy caches in `%LOCALAPPDATA%\darner\cache` remain untouched)
 - **Environment variables:** all existing `DARNER_*` switches continue to work as before (see [docs/environment-variables.md](docs/environment-variables.md))
 - **Driver profile:** the existing `"Darner (shader heap)"` NVIDIA profile is preserved and extended to cover `potatodarner.exe` and `potatodarner-native.exe`
-- **Executables & runtime library:** `potatodarner.exe` (launcher), `potatodarner-native.exe` (program builder), and `potatodarner_native.dll` (`potatodarner_start`)
+- **Executables & runtime library:** `potatodarner.exe` (launcher, with the native runtime bundled inside), `potatodarner-native.exe` (program builder), and `potatodarner_native.dll` (`potatodarner_start`)
+
+## Installation
+
+### Requirements
+- Windows 10/11 x64
+- [Visual C++ 2015–2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+- A Direct3D 12 GPU supporting Mesh Shaders and Shader Model 6.6 (DirectX Raytracing 1.1 is optional for ray-traced lighting)
+- Your own lawfully obtained title files (unpacked folder)
+
+### Fresh Install
+1. Go to the [Releases](https://github.com/OmKulthe1/potatodarner/releases) page and download **`potatodarner.exe`**.
+   - `potatodarner.exe` bundles `potatodarner-native.exe` and `potatodarner_native.dll` inside it and automatically extracts them into a `native\` subfolder on launch.
+   - The standalone `potatodarner-native.exe` and `potatodarner_native.dll` files are also attached on each release for manual placement or troubleshooting — if you download them manually, place them inside `<title-folder>\native\` (not the root folder).
+2. Copy `potatodarner.exe` into your title folder, beside the title's executable.
+   - **Mods note:** if you use a `dxgi.dll` proxy or similar loader DLL, place it inside `<title-folder>\native\`, because the runtime executes from `native\`.
+3. Double-click `potatodarner.exe` to start (or launch from PowerShell with flags such as `--console series-s`):
+   ```powershell
+   & "C:\path\to\title-folder\potatodarner.exe" run "C:\path\to\title-folder\title.exe" --execute --console series-s
+   ```
+4. Accept the first-run prompts:
+   - **NVIDIA shader heap:** sets the driver shader heap to `2048 MiB` (`1024 MiB` on 8 GB cards) and power mode to **Prefer maximum performance** to prevent `0x887A0005` crashes.
+   - **Optional upscalers / frame generation:** download DLSS/Streamline (`potatodarner.exe get-dlss`), AMD FSR (`potatodarner.exe get-fsr`), or Intel XeSS (`potatodarner.exe get-xess`) when prompted or anytime via CLI.
+   - **Dual-GPU laptops:** in **Windows Settings → System → Display → Graphics**, set `potatodarner.exe` (and `native\potatodarner.exe` after first run) to **High performance**.
+5. Let the **Preparing shaders** pre-compiler finish before playing. Clicking **Play now** skips ahead and builds the rest live, which causes stutter.
+
+### Upgrading from Darner or an Earlier PotatoDarner Release
+1. Close the program cleanly via **F1 → Save → Save and close game** so the GPU driver flushes its shader cache.
+2. Replace `potatodarner.exe` with the new release. On startup, `potatodarner.exe` checks BLAKE3 hashes and automatically updates `native\potatodarner-native.exe` and `native\potatodarner_native.dll` when they differ.
+   - Your existing saves, settings (`%LOCALAPPDATA%\darner\data`), and caches (`%LOCALAPPDATA%\darner\cache-next`) are kept automatically.
+   - *Manual fallback:* if you copied standalone `potatodarner-native.exe` or `potatodarner_native.dll` yourself, copy the matching release versions into `<title-folder>\native\`.
+3. **One-time driver cache rebuild when upgrading to `v0.1.1` (NVIDIA):** run once with `DARNER_PC_RENDER_AGAIN=look` so shader pre-compilation populates and preserves `NVIDIA\DXCache`:
+   ```powershell
+   $env:DARNER_PC_RENDER_AGAIN = "look"
+   & "C:\path\to\title-folder\potatodarner.exe"
+   ```
+   After that session finishes, launch normally without the variable. *(If skipped, the driver may keep compiling pipelines on background threads during play.)*
+
+### Quick Verification
+Check the newest log in `%LOCALAPPDATA%\darner\logs\`:
+- `potatodarner.exe` is running from the title folder and `native\` has updated `potatodarner-native.exe` and `potatodarner_native.dll`.
+- After running `DARNER_PC_RENDER_AGAIN=look` once, a matching `*-pipelines.log` appears in `%LOCALAPPDATA%\darner\logs\`.
 
 ## Optimizations Implemented in This Fork
 
