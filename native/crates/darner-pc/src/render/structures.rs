@@ -625,9 +625,9 @@ impl Recorder {
                 rays::barrier_after_copy(&list);
             }
         }
-        // Shrink oversized spike benches back to `floor` after 8 consecutive small batches when VRAM is short
+        // Shrink oversized spike benches back to `floor` after consecutive small batches on short-budget or small-VRAM cards
         // (prevents continuous driving from keeping 112+ MiB pinned while avoiding single-batch alloc thrash).
-        if shrink_bench && super::super::card::short() {
+        if shrink_bench && (super::super::card::short() || super::super::card::small_vram()) {
             if let Some(old) = self.bench.take() {
                 r.rays.counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
                 r.rays.counts.benches.fetch_sub(1, Relaxed);
@@ -639,7 +639,7 @@ impl Recorder {
 
     /// Releases an idle scratch buffer on small-VRAM/short-budget cards after 60 frames without a build.
     pub(super) fn trim_bench(&mut self, frame: u64) {
-        if super::super::card::short() && self.bench.as_ref().is_some_and(|b| frame.saturating_sub(b.last_frame) >= 60) {
+        if (super::super::card::short() || super::super::card::small_vram()) && self.bench.as_ref().is_some_and(|b| frame.saturating_sub(b.last_frame) >= 60) {
             let r = self.shared();
             if let Some(old) = self.bench.take() {
                 r.rays.counts.bench_bytes.fetch_sub(old.bytes, Relaxed);

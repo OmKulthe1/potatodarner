@@ -280,19 +280,29 @@ impl Cached {
         let last_block = (off + n - 1) / BLOCK;
         let count = last_block - first_block + 1;
         // Snapshot all blocks, copy with no per-block fence, issue one `_mm_mfence()`, then retry only mismatched blocks.
-        let mut snaps: Vec<(usize, usize, [u64; PIECE_SHARDS])> = Vec::with_capacity(count);
+        // Stack-allocate up to 8 block snapshots (2 MiB) so common calls never hit the heap allocator.
+        const INLINE_SNAPS: usize = 8;
+        let mut inline = [(0usize, 0usize, [0u64; PIECE_SHARDS]); INLINE_SNAPS];
+        let mut heap: Vec<(usize, usize, [u64; PIECE_SHARDS])> = if count > INLINE_SNAPS { Vec::with_capacity(count) } else { Vec::new() };
+        let mut len = 0usize;
         let mut from = off;
         while from < off + n {
             let b = from / BLOCK;
             let to = ((b + 1) * BLOCK).min(off + n);
             let before: [u64; PIECE_SHARDS] = std::array::from_fn(|i| self.pieces[b][i].0.load(Acquire));
             copy(from, to - from);
-            snaps.push((from, to - from, before));
+            if count > INLINE_SNAPS {
+                heap.push((from, to - from, before));
+            } else {
+                inline[len] = (from, to - from, before);
+                len += 1;
+            }
             from = to;
         }
         // SAFETY: every x86-64 processor has it; orders all copied WC stores before re-reading `pieces`.
         unsafe { std::arch::x86_64::_mm_mfence() };
-        for (start, len, mut before) in snaps {
+        let snaps = if count > INLINE_SNAPS { &heap[..] } else { &inline[..len] };
+        for &(start, len, mut before) in snaps {
             let block = &self.pieces[start / BLOCK];
             let mut after: [u64; PIECE_SHARDS] = std::array::from_fn(|i| block[i].0.load(Acquire));
             if after == before {

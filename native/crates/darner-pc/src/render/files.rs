@@ -651,6 +651,11 @@ impl Store {
         self.kept_bytes += bytes;
     }
 
+    /// Bytes of unshown textures that currently reside on the card (DEFAULT VRAM), excluding those moved `beside` into system RAM.
+    fn kept_vram_bytes(&self) -> u64 {
+        self.kept.values().filter_map(|name| self.named.get(name)).filter(|s| !s.tex.is_beside()).map(|s| s.bytes).sum()
+    }
+
     /// Lets go of those nobody has, but for so many bytes. The textures that left VRAM.
     fn trim(&mut self, bytes: u64) -> Vec<(Name, Key, Arc<Tex>)> {
         let mut gone = Vec::new();
@@ -664,6 +669,13 @@ impl Store {
         }
         gone
     }
+}
+
+/// Computes how many idle bytes may remain after subtracting non-file VRAM consumers (`others`).
+/// Only VRAM-resident idle bytes (`kept_vram`) belong against DXGI `LOCAL` usage; L0 `beside` RAM must not be subtracted from VRAM.
+fn trim_allowance(budget: u64, used: u64, spare: u64, kept_vram: u64, beside: u64) -> u64 {
+    let others = used.saturating_sub(spare + kept_vram);
+    budget.saturating_sub(reserve(budget)).saturating_sub(others).saturating_sub(beside)
 }
 
 /// What textures nobody shows leave free of the `room` the game has on the card.
@@ -1042,9 +1054,9 @@ impl Files {
         self.card.memory()
     }
 
-    /// Of that, textures nobody has any more, which stay while there is room ([`Files::trim`]).
+    /// Of that, textures nobody has any more on the card (excluding L0 `beside` RAM), which stay while there is room ([`Files::trim`]).
     pub(super) fn kept_for_later(&self) -> u64 {
-        self.books().store.kept_bytes
+        self.books().store.kept_vram_bytes()
     }
 
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Files>, String> {
@@ -1778,16 +1790,13 @@ impl Files {
             self.card.snapshot_trim();
             pool_bytes = self.card.snapshot_stats().0;
         }
-        let kept = books.store.kept_bytes;
+        let kept_vram = books.store.kept_vram_bytes();
         let pressure = budget.is_some_and(|(room, used)| under_pressure(room, used));
-        let most = budget.map_or(UNTOLD, |(budget, used)| {
-            let others = used.saturating_sub(spare + kept);
-            budget.saturating_sub(reserve(budget)).saturating_sub(others).saturating_sub(beside)
-        });
+        let most = budget.map_or(UNTOLD, |(budget, used)| trim_allowance(budget, used, spare, kept_vram, beside));
         // Leave room only for captures that actually still hold VRAM while waiting for their copy to finish.
         let room = budget.map_or(0, |(room, _)| room);
         let headroom = self.counts.capture_bytes.load(Relaxed).min(capture_headroom(room));
-        let most = most.min(promise::may_stay(kept, spare)).saturating_sub(headroom);
+        let most = most.min(promise::may_stay(kept_vram, spare)).saturating_sub(headroom);
         let evicted = books.store.trim(most);
         self.counts.trimmed.fetch_add(evicted.len() as u64, Relaxed);
         let captures = self.take_evicted(&mut books, evicted, allowed, pressure, room, &mut released);

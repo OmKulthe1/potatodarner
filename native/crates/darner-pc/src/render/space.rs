@@ -133,7 +133,7 @@ struct Heap {
 
 /// Empty heaps above the reserve, regardless of their age.
 fn excess_heaps_for(empty: usize, small: bool, short: bool) -> usize {
-    let keep = if short { 4 } else if small { 24 } else { SPARE };
+    let keep = if short { 4 } else if small { 12 } else { SPARE };
     empty.saturating_sub(keep)
 }
 
@@ -147,7 +147,7 @@ fn low_for(small: bool, short: bool) -> usize {
     if short {
         (1536 << 10) / GRANULE as usize
     } else if small {
-        (12 << 20) / GRANULE as usize
+        (6 << 20) / GRANULE as usize
     } else {
         LOW
     }
@@ -3317,12 +3317,12 @@ mod tests {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         assert_eq!(excess_heaps_for(48, false, false), 0);
-        assert_eq!(excess_heaps_for(48, true, false), 24);
+        assert_eq!(excess_heaps_for(48, true, false), 36);
         assert_eq!(excess_heaps_for(48, false, true), 44);
         assert_eq!(excess_heaps_for(48, true, true), 44);
         // `low_for` must never exceed the empty-heap reserve (otherwise `frame()` re-allocates heaps `heaps_go()` just freed).
         let tiles_small = (HEAP_SMALL / GRANULE) as usize;
-        assert!(low_for(true, false) <= 24 * tiles_small);
+        assert!(low_for(true, false) <= 12 * tiles_small);
         assert!(low_for(true, true) < 4 * tiles_small);
         assert!(low_for(false, true) < 4 * (HEAP / GRANULE) as usize);
         assert!(low_for(true, false) < low_for(false, false));

@@ -204,8 +204,9 @@ impl Pending {
                     }
                 }
                 if self.changes[i].from == c.to {
+                    let mid = c.from;
                     self.changes.swap_remove(i);
-                    return true;
+                    return cancels_write(mid);
                 }
                 return false;
             }
@@ -215,6 +216,12 @@ impl Pending {
         self.changes.push(c);
         false
     }
+}
+
+/// Returns whether cancelling a `A -> mid -> A` layout pair still requires a memory barrier.
+/// Only `DepthRead` is strictly read-only; all other layouts (including `Home`, where copies can write) stay conservative.
+fn cancels_write(mid: Layout) -> bool {
+    mid != Layout::DepthRead
 }
 
 /// One texture barrier.
@@ -1226,5 +1233,26 @@ mod tests {
         t.segment();
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn cancelling_depth_read_transition_skips_memory_barrier() {
+        let mk = |from, to| Change {
+            resource: 1,
+            twins: [0, 0],
+            of: [1, 1],
+            from,
+            to,
+            range: Some(Range { mips: [0, 1], slices: [0, 1], planes: [0, 1] }),
+        };
+        let mut p = Pending::default();
+        assert!(!p.push(mk(Layout::Home, Layout::DepthRead)));
+        assert!(!p.push(mk(Layout::DepthRead, Layout::Home)));
+        assert!(p.changes.is_empty());
+
+        assert!(!p.push(mk(Layout::Home, Layout::Target)));
+        assert!(p.push(mk(Layout::Target, Layout::Home)));
+        assert!(!p.push(mk(Layout::DepthRead, Layout::Home)));
+        assert!(p.push(mk(Layout::Home, Layout::DepthRead)));
     }
 }

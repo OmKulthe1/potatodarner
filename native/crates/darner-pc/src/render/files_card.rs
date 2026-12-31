@@ -58,6 +58,36 @@ const CHUNK: u64 = 16 << 20;
 const CHUNKS: usize = 16;
 /// Buffers for rows that nobody has used for a while go, but for these.
 const CHUNKS_KEPT: usize = 2;
+
+/// Staging chunk cap scaled down on <= 16 GiB RAM systems to avoid driving free physical RAM near zero during bursts.
+fn chunks_cap(small_ram: bool) -> usize {
+    if small_ram { 6 } else { CHUNKS }
+}
+
+/// Idle staging chunks retained after `KEPT`.
+fn chunks_kept_cap(small_ram: bool) -> usize {
+    if small_ram { 1 } else { CHUNKS_KEPT }
+}
+
+/// Whether `fill` must emit a global `COPY_DEST -> COPY_SOURCE` barrier before copying from `old`.
+/// Resources written in prior command lists have already decayed to COMMON on the copy queue; only
+/// resources written earlier in *this* list require a barrier (and emitting one covers all prior writes).
+fn needs_copy_barrier(written_in_list: &mut Vec<usize>, old: usize) -> bool {
+    if written_in_list.contains(&old) {
+        written_in_list.clear();
+        true
+    } else {
+        false
+    }
+}
+
+/// Credits freed DEFAULT-heap bytes back to `left` unless `left` is still the `i64::MAX` sentinel.
+fn credit_left_atomic(left: &AtomicI64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = left.fetch_update(Relaxed, Relaxed, |v| (v != i64::MAX).then(|| v.saturating_add(bytes as i64)));
+}
 /// Bytes of one buffer of rows kept for the RAM-VRAM cache (GPU-visible system memory).
 const SNAPSHOT_CHUNK: u64 = 16 << 20;
 /// Why a snapshot could not be made room for: the limit is reached, not the card or the PC.
@@ -1083,10 +1113,11 @@ impl Card {
                     *last = now;
                     c.clone()
                 });
+                let max_chunks = chunks_cap(super::card::small_ram());
                 // (Only for the card, and only while it has something to do.)
                 let next = match free {
                     Some(c) => Some(c),
-                    None if room.all.len() < CHUNKS || !patient || !self.busy() => {
+                    None if room.all.len() < max_chunks || !patient || !self.busy() => {
                         let c = self.chunk(CHUNK)?;
                         room.all.push((c.clone(), now));
                         Some(c)
@@ -1566,6 +1597,7 @@ impl Failure {
 /// Records the copies of some jobs; `held`: what lists that name it need to live.
 fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) {
     let c = &card.counts;
+    let mut written_in_list: Vec<usize> = Vec::new();
     for job in jobs {
         let Some(into) = job.into.there() else {
             job.into.mark_failed();
@@ -1585,18 +1617,19 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
         // SAFETY: the list names textures and buffers the jobs and `held` hold, which are kept until it has run.
         unsafe {
             if let Some((old, parts)) = older {
-                // (The older one may have been filled a moment ago, in this list.)
-                let b = [D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                }];
-                list.Barrier(&[D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_GLOBAL,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
-                }]);
+                if needs_copy_barrier(&mut written_in_list, old.resource.as_raw() as usize) {
+                    let b = [D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    }];
+                    list.Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
+                    }]);
+                }
                 for &(from, to) in parts {
                     list.CopyTextureRegion(&of_part(&into.resource, to), 0, 0, 0, &of_part(&old.resource, from), None);
                 }
@@ -1611,27 +1644,18 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
                 c.uploaded.fetch_add(u.bytes, Relaxed);
             }
         }
+        written_in_list.push(into.resource.as_raw() as usize);
         held.push(into);
     }
 }
 
 /// Records the copies of textures that left the card into their GPU-visible RAM snapshots.
+/// Sources live in prior submitted copy-queue lists (already decayed to COMMON), so no intra-list barrier is needed.
 fn fill_captures(card: &Card, list: &ID3D12GraphicsCommandList7, captures: &[(Capture, Arc<Made>)], held: &mut Vec<Arc<Made>>) {
     let c = &card.counts;
     for (cap, made) in captures {
         // SAFETY: the list names the texture and its snapshot buffer, both held until the list has run.
         unsafe {
-            let b = [D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-            }];
-            list.Barrier(&[D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
-            }]);
             let mut parts = 0u64;
             for p in &cap.snap.pieces {
                 let Some(part) = cap.tex.part(p.level, p.slice) else { continue };
@@ -1893,27 +1917,35 @@ impl Worker {
         let mut gone = Vec::new();
         if !card.keep_heaps.load(Relaxed) {
             let short = card.short.load(Relaxed);
+            let mut freed_vram = 0u64;
             for h in lock(&card.heaps).iter_mut().flatten() {
                 if h.as_ref().is_some_and(|h| h.empty.is_some_and(|e| short || h.closing.is_some() || e.elapsed() >= KEPT)) {
                     card.counts.emptied.fetch_add(u64::from(h.as_ref().is_some_and(|h| h.closing.is_some())), Relaxed);
-                    gone.extend(h.take());
+                    if let Some(dropped) = h.take() {
+                        if !dropped.beside {
+                            freed_vram += dropped.bytes;
+                        }
+                        gone.push(dropped);
+                    }
                 }
             }
+            credit_left_atomic(&card.left, freed_vram);
             card.choose();
         }
+        let kept_cap = chunks_kept_cap(super::card::small_ram());
         let chunks = {
             let mut room = lock(&card.room);
-            if room.all.len() > CHUNKS_KEPT {
+            if room.all.len() > kept_cap {
                 let active = room.now.as_ref().map(|(c, _)| Arc::as_ptr(c));
                 let mut kept_free = 0usize;
                 let mut drop_list = Vec::new();
                 let mut stay = Vec::with_capacity(room.all.len());
-                // Retain the most recently used free chunks up to `CHUNKS_KEPT`, drop older idle ones past `KEPT`.
+                // Retain the most recently used free chunks up to `kept_cap`, drop older idle ones past `KEPT`.
                 for (c, last) in room.all.drain(..) {
                     let is_active = active == Some(Arc::as_ptr(&c));
                     if Arc::strong_count(&c) > 1 || is_active {
                         stay.push((c, last));
-                    } else if kept_free < CHUNKS_KEPT || last.elapsed() < KEPT {
+                    } else if kept_free < kept_cap || last.elapsed() < KEPT {
                         kept_free += 1;
                         stay.push((c, last));
                     } else {
@@ -2589,5 +2621,33 @@ mod tests {
         assert!(!should_prefer_beside(false, 0));
         // Low-VRAM move batch must not double above normal batch limits.
         assert_eq!(MOVES[1], MOVES[0]);
+    }
+
+    #[test]
+    fn copy_barrier_credit_and_ram_staging_caps() {
+        let mut written = Vec::new();
+        // Prior-list resource needs no intra-list barrier.
+        assert!(!needs_copy_barrier(&mut written, 0x100));
+        written.push(0x200);
+        // Different resource from prior list still needs no barrier.
+        assert!(!needs_copy_barrier(&mut written, 0x100));
+        assert_eq!(written, vec![0x200]);
+        // Resource written earlier in the same list triggers one barrier and clears pending writes.
+        assert!(needs_copy_barrier(&mut written, 0x200));
+        assert!(written.is_empty());
+        // Follow-up read of the same resource needs no second barrier.
+        assert!(!needs_copy_barrier(&mut written, 0x200));
+
+        // Crediting freed DEFAULT heaps preserves the uninitialized `i64::MAX` sentinel.
+        let left = AtomicI64::new(i64::MAX);
+        credit_left_atomic(&left, 16 << 20);
+        assert_eq!(left.load(Relaxed), i64::MAX);
+        left.store(-(16 << 20), Relaxed);
+        credit_left_atomic(&left, 16 << 20);
+        assert_eq!(left.load(Relaxed), 0);
+
+        // <= 16 GiB RAM caps write-back staging below 256 MiB while keeping room for FLYING=3.
+        assert_eq!((chunks_cap(true), chunks_kept_cap(true)), (6, 1));
+        assert_eq!((chunks_cap(false), chunks_kept_cap(false)), (CHUNKS, CHUNKS_KEPT));
     }
 }

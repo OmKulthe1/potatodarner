@@ -13,10 +13,12 @@ PotatoDarner is a **fork of [Darner](https://git.gtahub.st/TrustNo1/Darner)** �
 | **RAM** | 16 GB (`15.2 GiB` usable, 2× DDR5-4800 MT/s) |
 | **OS** | Windows 11 (build `26300`) |
 
-**Measured in `v0.1.2` (`1920×1080` output, DLSS Balanced `0.580` / `1112×624 → 1080p`, `series-s`):**
-- **Frame rate:** `15.0–17.8 fps` real (`56.2–66.5 ms/frame`, `6,573–7,842` draws/frame), **`28–36 fps` with XeSS FG 2×**.
+**Measured in `v0.1.2` (`series-s`, same laptop, before `v0.1.3`/`v0.1.4` builds):**
+- **DLSS Quality (`0.667`) alone:** **`26.2–29.8 fps` real** (`32.3–36.6 ms` GPU, `4,625–5,431` draws/frame).
+- **DLSS Quality (`0.667`) + frame generation:** `22.1–24.4 fps` real (`43–46` generated) with FSR 3.1.6 2× FG; `20.2–25.2 fps` real (`40–54` generated) early/mid with XeSS 1.3.1 2× FG (dropping to `15.8–20.3 fps` real / `44.1–50.7 ms` GPU in heavier scenes).
+- **Earlier DLSS Balanced (`0.580`) → 1080p run:** `15.0–17.8 fps` real (`56.2–66.5 ms/frame`, `6,573–7,842` draws/frame), **`28–36 fps` with XeSS FG 2×**.
 - **Driver cache fix verified:** after running **F1 → Shaders → Preload shaders** once, `NVIDIA\DXCache` is preserved and background driver CPU dropped from `3,531–4,522 ms/s` down to **`12.2–280.7 ms/s`**.
-- **CPU recording tail:** `19.8–21.3 ms` median (`lighting` improved to `16.6–22.0 ms`).
+- **CPU recording median:** improved from `24.8 ms` → `19.8–21.3 ms` → **`12.3–12.6 ms`** (`lighting` `8.5–13.5 ms`).
 - **Stability:** zero crashes, zero `ERROR` logs, zero `0x887A0005` / `0x8007000E` errors.
 
 ## Compatibility with Existing Darner Installs
@@ -104,6 +106,12 @@ All low-memory optimizations scale automatically from detected GPU VRAM budget a
 - **Scheduler & recording efficiency** (`order.rs`, `jobs.rs`, `recorder.rs`, `ahead.rs`): caps elevated worker priority at `THREAD_PRIORITY_HIGHEST` (preventing starvation of driver/audio/frame-pacing threads), limits background lookahead concurrency to `4`, defers `self.list()` lookup below `graphics_program(bits)` in `draw()`, removes `ahead.rs` O(N²) scans, and eliminates redundant clones in `layouts.rs`.
 - **Upscaling & sampler defaults** (`dlss.rs`, `samplers.rs`): defaults to `PRESET_K` / `UltraQuality` support and `8×` anisotropic filtering on `< 5 GiB` VRAM GPUs.
 - **Presentation & overlay responsiveness** (`screen.rs`, `pause.rs`): non-blocking `try_lock()` in `Screen::line()`, explicit release of upscaler/frame-generation/`plain` surfaces before `ResizeBuffers`, and hoisted widget-tree scanning (`4 → 1` walks) in `achievements/pause.rs`.
+
+### 7. PotatoDarner Menu, `4GB settings` Preset & GPU/VRAM/Barrier Fixes (`v0.1.3`–`v0.1.4`)
+- **Rebranded F1 menu & `4GB settings` preset** (`panels/f1/`): warm obsidian / golden-amber / mint-teal theme, rounded `PD` badge, header release badge & footer build string (`v0.1.4`), and a one-click **4GB settings** preset covering graphics and engine tweaks.
+- **Less PCIe texture spilling** (`card.rs`, `files_card.rs`, `files.rs`): lowers `< 10 GiB` restore hysteresis (`comfort_for`) so ~198 MiB more textures stay in fast VRAM on 3.5 GiB budgets instead of waiting behind double-counted `free_for + comfort` headroom; credits freed non-`beside` heaps back into `Card::left` immediately in `tidy()`; splits `kept_vram_bytes()` from L0 `beside` RAM in `Files::trim` and `kept_for_later()`.
+- **Fewer GPU barriers & PCIe stalls** (`files_card.rs`, `transfer.rs`, `layouts.rs`): removes redundant global `COPY_DEST -> COPY_SOURCE` barriers in `fill_captures()` and skips them in `fill()` unless the source was written earlier in the same command list; filters skipped/waiting `in_place` textures in `rows_in_place()` *before* opening a command list or emitting layout barriers; switches wide rows in `rows_in()` to `send_wc_nofence` + single trailing `wc_fence()`; skips `SYNC_ALL` memory barriers when cancelling strictly read-only `DepthRead` transitions.
+- **Tighter staging, scratch & heap caps** (`transfer.rs`, `files_card.rs`, `structures.rs`, `space.rs`, `cached.rs`): caps `GPU_UPLOAD` staging chunks to `2` on `< 5 GiB` VRAM (`~24 MiB` saved when `!short`), caps write-back RAM staging to `6 / 1` on `<= 16 GiB` RAM, enables ray-structure bench shrinking and 60-frame idle trim on `small_vram()`, lowers pre-short small-VRAM empty-heap reserve and `low_for` from `12 MiB` to `6 MiB`, and stack-allocates up to 8 block snapshots in `cached::whole()`.
 
 ## Documentation
 

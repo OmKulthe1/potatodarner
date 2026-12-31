@@ -987,3 +987,20 @@ fn capture_limits_scale_down_on_small_vram_cards() {
     assert_eq!(reserve(3584 << 20), (3584 << 20) / 10);
     assert_eq!(reserve(12 << 30), 1 << 30);
 }
+
+#[test]
+fn trim_allowance_excludes_beside_ram_from_vram_usage() {
+    const MIB: u64 = 1 << 20;
+    let budget = 3584 * MIB;
+    let res = reserve(budget); // 358 MiB
+    let used = 3100 * MIB; // DXGI LOCAL VRAM only
+    let spare = 100 * MIB;
+    let kept_vram = 200 * MIB;
+    let kept_beside = 250 * MIB;
+    let beside = 400 * MIB;
+    // Correct: only `kept_vram` is subtracted from DXGI `used` when computing `others`.
+    let expected = budget.saturating_sub(res).saturating_sub(used - (spare + kept_vram)).saturating_sub(beside);
+    assert_eq!(trim_allowance(budget, used, spare, kept_vram, beside), expected);
+    // Mixing `kept_beside` into `kept_vram` would under-count `others` and inflate the allowance.
+    assert!(trim_allowance(budget, used, spare, kept_vram + kept_beside, beside) > expected);
+}

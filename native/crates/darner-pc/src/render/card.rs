@@ -212,13 +212,14 @@ pub(super) fn reserve_for(room: u64) -> u64 {
     }
 }
 
-/// Free VRAM headroom before textures spilled beside the card move back in: 512 MiB on >= 10 GiB cards, 7.5% clamped to [128, 512] MiB below that.
+/// Free VRAM headroom before textures spilled beside the card move back in: 512 MiB on >= 10 GiB cards, 2% clamped to [64, 256] MiB below that
+/// (since `limit::free_for` already reserves 10% below the budget line, adding another 7.5% forced ~18% VRAM idle before restoring).
 pub(super) fn comfort_for(room: u64) -> i64 {
     const COMFORT: u64 = 512 << 20;
     let bytes = if room >= LARGE_VRAM {
         COMFORT
     } else {
-        (room.saturating_mul(3) / 40).clamp(128 << 20, COMFORT)
+        (room / 50).clamp(64 << 20, 256 << 20)
     };
     bytes as i64
 }
@@ -552,10 +553,10 @@ mod tests {
         assert!(small_vram_for(b35) && !small_vram_for(6 * GIB) && !small_vram_for(0));
         assert_eq!(short_for(b35), b35 * 3 / 40);
         assert_eq!(reserve_for(b35), b35 / 10);
-        assert_eq!(comfort_for(b35), (b35 * 3 / 40) as i64);
-        assert!(reserve_for(b35) < 400 * MIB && short_for(b35) < 300 * MIB);
+        assert_eq!(comfort_for(b35), (b35 / 50) as i64);
+        assert!(reserve_for(b35) < 400 * MIB && short_for(b35) < 300 * MIB && comfort_for(b35) < (96 * MIB) as i64);
         // Tiny budgets stay clamped at safe floors.
-        assert_eq!((short_for(GIB), reserve_for(GIB), comfort_for(GIB)), (192 * MIB, 256 * MIB, 128 * MIB as i64));
+        assert_eq!((short_for(GIB), reserve_for(GIB), comfort_for(GIB)), (192 * MIB, 256 * MIB, 64 * MIB as i64));
     }
 
     #[test]

@@ -23,8 +23,8 @@ const FRAMES: u64 = 6;
 /// Pieces kept for later.
 const KEPT: usize = 8;
 
-fn kept_cap(short: bool) -> usize {
-    if short { 0 } else { KEPT }
+fn kept_cap(short: bool, small_vram: bool) -> usize {
+    if short { 0 } else if small_vram { 2 } else { KEPT }
 }
 
 #[derive(Default)]
@@ -75,12 +75,14 @@ impl Uploads {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut gone = Vec::new();
         let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let short = super::super::card::short();
+        let cap = kept_cap(short, super::super::card::small_vram());
         while c.used.front().is_some_and(|(since, _)| since + FRAMES <= now) {
             let (_, m) = c.used.pop_front().expect("just seen");
-            if m.bytes == CHUNK && c.free.len() < kept_cap(super::super::card::short()) { c.free.push(m) } else { gone.push(m) }
+            if m.bytes == CHUNK && c.free.len() < cap { c.free.push(m) } else { gone.push(m) }
         }
-        if super::super::card::short() && !c.free.is_empty() {
-            gone.append(&mut c.free);
+        if c.free.len() > cap {
+            gone.extend(c.free.drain(cap..));
         }
         drop(c);
         // (Freed outside the lock.)
@@ -420,19 +422,45 @@ impl Recorder {
         let own = self.tracker.written();
         self.r.textures.wrote(own);
         let written = self.r.textures.written();
+        if written.is_empty() {
+            return;
+        }
+        // Filter skipped/waiting textures *before* opening a command list or emitting layout barriers.
+        let mut ready = Vec::with_capacity(written.len());
+        let mut later = Vec::new();
+        for t in written {
+            let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { continue };
+            let shown = p.show(&self.r.space);
+            if shown == Ok(false) && p.waits() {
+                self.r.textures.counts.rows_later.fetch_add(1, Relaxed);
+                later.push(t);
+                continue;
+            }
+            let rows = p.rows;
+            ready.push((t, rows, shown));
+        }
+        if !later.is_empty() {
+            self.r.textures.wrote(later);
+        }
+        if ready.is_empty() {
+            return;
+        }
         // SAFETY: the caller's.
-        if written.is_empty() || !unsafe { self.begin() } {
+        if !unsafe { self.begin() } {
+            self.r.textures.wrote(ready.into_iter().map(|(t, _, _)| t).collect());
             return;
         }
         // SAFETY: as above.
         unsafe { self.barriers() };
-        written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
+        ready.iter().for_each(|(t, _, _)| self.tracker.visit(t, Range::whole(t)));
         let list = self.list();
         self.tracker.emit(&list);
         self.mark(clock::ROWS, || "rows for the title's processor".into());
-        for t in &written {
-            self.put_in_place(&list, t);
-            self.tracker.after_visit(t, Range::whole(t));
+        for (t, rows, shown) in ready {
+            if let Err(why) = self.rows_to(&list, &t, 0, rows, shown) {
+                self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, rows.address));
+            }
+            self.tracker.after_visit(&t, Range::whole(&t));
         }
         self.tracker.memory();
         self.worked = true;
@@ -586,8 +614,18 @@ impl Recorder {
             let r = self.shared();
             let (m, at) = r.uploads.take(pitch * u64::from(rows) * u64::from(layers), 512)?;
             let source = get::<usize>(from + end::OBJECT);
+            let stream_wc = row >= 64;
             for i in 0..u64::from(rows) * u64::from(layers) {
-                std::ptr::copy_nonoverlapping((source + (i * row) as usize) as *const u8, (m.cpu + (at + i * pitch) as usize) as *mut u8, row as usize);
+                let src = (source + (i * row) as usize) as *const u8;
+                let dst = (m.cpu + (at + i * pitch) as usize) as *mut u8;
+                if stream_wc {
+                    super::super::cached::send_wc_nofence(src, dst, row as usize);
+                } else {
+                    std::ptr::copy_nonoverlapping(src, dst, row as usize);
+                }
+            }
+            if stream_wc {
+                super::super::cached::wc_fence();
             }
             let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: at,
@@ -1007,5 +1045,18 @@ impl Recorder {
             self.tracker.memory();
             self.worked = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_staging_cap_scales_for_small_vram_and_pressure() {
+        assert_eq!(kept_cap(true, true), 0);
+        assert_eq!(kept_cap(true, false), 0);
+        assert_eq!(kept_cap(false, true), 2);
+        assert_eq!(kept_cap(false, false), KEPT);
     }
 }
