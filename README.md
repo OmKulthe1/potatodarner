@@ -113,6 +113,18 @@ All low-memory optimizations scale automatically from detected GPU VRAM budget a
 - **Fewer GPU barriers & PCIe stalls** (`files_card.rs`, `transfer.rs`, `layouts.rs`): removes redundant global `COPY_DEST -> COPY_SOURCE` barriers in `fill_captures()` and skips them in `fill()` unless the source was written earlier in the same command list; filters skipped/waiting `in_place` textures in `rows_in_place()` *before* opening a command list or emitting layout barriers; switches wide rows in `rows_in()` to `send_wc_nofence` + single trailing `wc_fence()`; skips `SYNC_ALL` memory barriers when cancelling strictly read-only `DepthRead` transitions.
 - **Tighter staging, scratch & heap caps** (`transfer.rs`, `files_card.rs`, `structures.rs`, `space.rs`, `cached.rs`): caps `GPU_UPLOAD` staging chunks to `2` on `< 5 GiB` VRAM (`~24 MiB` saved when `!short`), caps write-back RAM staging to `6 / 1` on `<= 16 GiB` RAM, enables ray-structure bench shrinking and 60-frame idle trim on `small_vram()`, lowers pre-short small-VRAM empty-heap reserve and `low_for` from `12 MiB` to `6 MiB`, and stack-allocates up to 8 block snapshots in `cached::whole()`.
 
+### 8. Native Series S Preset, Top-Right Benchmark & Late-Run Cliff Fixes (`v0.1.5`)
+- **Native Series S preset** (`panels/f1/extra.rs`, `picture.rs`, `locales/*.json`): adds `"Native Series S"` (`series_s`) right after `"4GB settings"` restoring `series-s` console defaults (`1920×1080`, title TAAU `1280×720`, hardware RT default, `DARNER_RR=0`, and resetting all 42 `[untested]` engine tweaks).
+- **Top-right F1 driving benchmark with read-only save protection** (`panels/f1/beach_bench.rs`, `overlay/dmenu.rs`, `look.rs`, `system/saves.rs`, `trainer/mod.rs`, `render/frames.rs`): adds a **Benchmark** pill left of the `Expert` switch that blocks all disk save writes and deletes (`saves::set_read_only(true)`), teleports to the heavy coastal street corridor from `tools/bench-kit/routes/areas.txt`, spawns a vehicle, and logs lossless frame times, 1%/0.1% lows, p50/p95/p99, draws, VRAM, shared/beside, strayed memory, and RAM to `%LOCALAPPDATA%\darner\logs\benchmark-ocean-beach-*.log`.
+- **Preventing late-run WDDM eviction & frame-time collapse** (`space.rs`, `card.rs`, `views.rs`, `transfer.rs`, `files_card.rs`, `files.rs`, `stale.rs`, `layouts.rs`, `limit.rs`):
+  - Lowers dealt `space.rs` buffer-slab residency priority to `NORMAL` on `< 5 GiB` VRAM so WDDM protects active render targets and RT BVHs ahead of streaming buffer slabs.
+  - Adds a 1 s empty-heap grace period (unless over DXGI budget) and raises `short()` reserve from `4` to `8` slabs (`low_for = 3 MiB`) to eliminate `CreateHeap`/`UpdateTileMappings` thrash.
+  - Moves `Uploads` CPU→GPU copy staging out of `GPU_UPLOAD` VRAM into `D3D12_HEAP_TYPE_UPLOAD` system RAM (`Mapped::new_upload`).
+  - Splits `Store::trim` (`trim_split`) so DXGI VRAM pressure keeps up to `min(256 MiB, avail_phys / 4)` of warm L0 `beside` textures when free RAM/commit permits (`>= 512 MiB` / `>= 4 GiB`).
+  - Allows L0 spill down to `128 MiB` free RAM only when VRAM is actively evicted (`strayed >= 64 MiB`) and pagefile commit has `>= 4 GiB` free.
+  - Halves `stale.rs` dead-target demotion windows (`OLD_PICTURE 1200 → 600`, `OLD 3600 → 1800`) on `small_vram() && short()`.
+  - Widens `< 10 GiB` `comfort_for` to `4%` (`[96, 256] MiB`), drops freed DEFAULT heaps before crediting `left` (capped at `0`), rate-limits `l0_skipped` warnings, clarifies `on card` vs `total incl. beside` in `files:` logs, drops redundant frame-end `after_visit()` in `rows_in_place()`, and skips back-to-back double `SYNC_ALL` barriers between `Tracker::leave()`+`emit()` and `Tracker::enter()`.
+
 ## Documentation
 
 | Guide | What it covers |

@@ -870,6 +870,7 @@
         "look.start.picture_preset.about": "Règle d'un coup résolution, console, DLSS, ray tracing et lumière : de Ultra performance (le plus d'images) à Max (le plus beau). Jusqu’à Élevé compris, le ray tracing est désactivé : les intérieurs paraissent plats et les sols ne reflètent rien. Activez-le ensuite si votre carte le supporte. Gauche et droite choisissent, Entrée applique, Espace revient. Une ligne changée ensuite le passe en Personnalisé ; les lignes fixées par une variable restent telles quelles.",
         "look.start.picture_preset.ask": "Appuyez sur Entrée pour appliquer ce préréglage.",
         "look.start.picture_preset.custom": "Personnalisé",
+        "look.start.picture_preset.series_s": "Native Series S",
         "look.start.picture_preset.done": "Préréglage appliqué : ses lignes prennent effet au prochain démarrage.",
         "look.start.picture_preset.high": "Élevé",
         "look.start.picture_preset.label": "Préréglages",

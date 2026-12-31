@@ -50,7 +50,7 @@ impl Uploads {
         let now = self.frame.load(Relaxed);
         let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if bytes > CHUNK {
-            let m = Arc::new(Mapped::new(&self.device, bytes.next_multiple_of(65536))?);
+            let m = Arc::new(Mapped::new_upload(&self.device, bytes.next_multiple_of(65536))?);
             c.used.push_back((now, m.clone()));
             return Ok((m, 0));
         }
@@ -63,7 +63,7 @@ impl Uploads {
         }
         let next = match c.free.pop() {
             Some(m) => m,
-            None => Arc::new(Mapped::new(&self.device, CHUNK)?),
+            None => Arc::new(Mapped::new_upload(&self.device, CHUNK)?),
         };
         if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
             c.used.push_back((now, full));
@@ -460,8 +460,8 @@ impl Recorder {
             if let Err(why) = self.rows_to(&list, &t, 0, rows, shown) {
                 self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, rows.address));
             }
-            self.tracker.after_visit(&t, Range::whole(&t));
         }
+        // Frame-end flush: leave readback textures in `Home` instead of bouncing back to `Written` right before `end()`/`leave()`.
         self.tracker.memory();
         self.worked = true;
     }

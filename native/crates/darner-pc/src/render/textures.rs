@@ -978,7 +978,8 @@ impl Textures {
         let these: Vec<&Arc<Tex>> = all.iter().zip(&over).filter(|((_, t), over)| **over && t.used.goes_first()).map(|((_, t), _)| t).collect();
         stale::count(&these.iter().flat_map(|t| t.memory()).collect::<Vec<_>>(), true);
         // (Something may have been done with one just now, before it counted least.)
-        these.iter().filter(|t| now.saturating_sub(t.used.last()) < stale::OLD_PICTURE).for_each(|t| t.touch());
+        let old_pic = stale::old_picture_for(super::card::small_vram() && super::card::short());
+        these.iter().filter(|t| now.saturating_sub(t.used.last()) < old_pic).for_each(|t| t.touch());
     }
 
     /// Those nobody wrote for long, for the log: which sizes have most of it, and how much is surely no part of the picture any more ([`stale`]).

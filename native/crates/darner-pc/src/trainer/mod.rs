@@ -1351,6 +1351,13 @@ pub fn controls_ready() -> bool {
     ready() && MATCHED[N::SetControlValueNextFrame as usize].load(Ordering::Relaxed)
 }
 
+static TELEPORT_TO: Mutex<Option<(f32, f32, Option<f32>)>> = Mutex::new(None);
+
+/// Requests a one-shot teleport to `(x, y, z)` on the next script tick (used by the Ocean Beach benchmark).
+pub(crate) fn teleport_to(x: f32, y: f32, z: Option<f32>) {
+    *TELEPORT_TO.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, z));
+}
+
 /// From the input poll: the controls keys hold now (empty: none).
 pub fn hold_controls(controls: &[u32]) {
     let mut held = HELD_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1593,6 +1600,7 @@ pub(crate) fn tick() {
     let asked = ASKED.swap(0);
     let asked = if locked() { 0 } else { asked };
     let spawn = SPAWN.swap(0, Ordering::Relaxed);
+    let teleport = TELEPORT_TO.lock().unwrap_or_else(|e| e.into_inner()).take();
     let give = GIVE.swap(0, Ordering::Relaxed);
     let loadout = LOADOUT.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let pick = WEATHER_PICK.swap(usize::MAX, Ordering::Relaxed);
@@ -1610,7 +1618,7 @@ pub(crate) fn tick() {
     t.waiting = later;
     ASKED.with(|b| *b |= later);
     (|mut t: &mut Thread| {
-        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX {
+        if on == 0 && t.done == 0 && asked == 0 && teleport.is_none() && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX {
             return;
         }
         let Some(p) = call(N::PlayerPedId, &[]) else { return };
@@ -1635,6 +1643,11 @@ pub(crate) fn tick() {
                 tracing::info!(key, said, "trainer: the action is done");
                 note(said.to_owned());
             }
+        }
+        if let Some((x, y, z)) = teleport {
+            let said = start_travel(&mut t, &c, x, y, z);
+            tracing::info!(x, y, ?z, said, "trainer: benchmark teleport");
+            note(said.to_owned());
         }
         if spawn != 0 {
             let said = direct::spawn(&mut t, spawn);

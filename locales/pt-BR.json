@@ -866,6 +866,7 @@
         "look.start.picture_preset.about": "Ajusta de uma vez resolução, console, DLSS, Ray Tracing e iluminação: de Ultra desempenho (mais FPS) até Máx. (melhor visual). Até Alta, o Ray Tracing fica desligado (interiores ficam menos realistas e o chão não reflete). Esquerda/Direita escolhe, Enter aplica, Espaço volta.",
         "look.start.picture_preset.ask": "Pressione Enter para aplicar esta predefinição.",
         "look.start.picture_preset.custom": "Personalizada",
+        "look.start.picture_preset.series_s": "Native Series S",
         "look.start.picture_preset.done": "Predefinição aplicada: as mudanças valem após reiniciar.",
         "look.start.picture_preset.high": "Alta",
         "look.start.picture_preset.label": "Predefinição gráfica",

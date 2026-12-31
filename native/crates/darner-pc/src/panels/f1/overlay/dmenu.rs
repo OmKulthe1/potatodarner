@@ -224,6 +224,8 @@ pub struct MenuView {
     pub expert: bool,
     pub expert_label: String,
     pub optimize_label: String,
+    pub benchmark_active: bool,
+    pub benchmark_label: String,
     pub presets: Option<(usize, Vec<String>)>,
     pub title: String,
     /// How the box closes and what the keys do, right of the title.
@@ -454,6 +456,7 @@ pub fn painted_list() -> Option<(usize, usize, usize, usize)> {
 pub enum Hit {
     More,
     Optimize,
+    Benchmark,
     Expert,
     Search,
     Preset(usize),
@@ -1054,7 +1057,35 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
     c.round_rect((p(knob), p(37.0), p(knob + 14.0), p(51.0)), p(7.0), ink, ink, 1.0, None);
     let end = px(switch - 34.0) - tw;
     hits.shortcuts.push((Hit::Expert, rect(end as f32 / k + 20.0, 26.0, w - 26.0, 62.0)));
-    let hint_room = if g.dock { 0 } else { end - sx1 - px(16.0) };
+    // Top-right Ocean Beach driving benchmark pill, just left of the Expert switch.
+    let bench_face = font(if g.dock { 12.0 } else { 13.0 }, true);
+    let bench_raw = if g.dock {
+        if v.benchmark_active { "Stop" } else { "Bench" }
+    } else if v.benchmark_label.is_empty() {
+        if v.benchmark_active { "Stop bench" } else { "Benchmark" }
+    } else {
+        &v.benchmark_label
+    };
+    let bench_w = c.text_width(bench_raw, bench_face) + px(if g.dock { 18.0 } else { 24.0 });
+    let bench_x1 = end - px(if g.dock { 8.0 } else { 14.0 });
+    let bench_x0 = bench_x1 - bench_w;
+    let (b_y0, b_y1) = (px(30.0), px(58.0));
+    let bench_fits = !g.dock || bench_x0 > title_end + px(8.0);
+    if bench_fits {
+        if v.shortcut == Some(Hit::Benchmark) {
+            c.round_rect(((bench_x0 - px(3.0)) as f32, (b_y0 - px(3.0)) as f32, (bench_x1 + px(3.0)) as f32, (b_y1 + px(3.0)) as f32), p(17.0), theme::WHITE, theme::WHITE, 1.0, Some(p(2.0).max(1.0)));
+        }
+        let (fill_a, fill_b, rim_a, rim_b, txt) = if v.benchmark_active {
+            (theme::PINK, theme::PINK, theme::WHITE, theme::PINK, theme::BG)
+        } else {
+            (theme::GRAPH_BG, theme::ROW_HI, theme::PINK, theme::CYAN, theme::TEXT)
+        };
+        c.round_rect((bench_x0 as f32, b_y0 as f32, bench_x1 as f32, b_y1 as f32), p(14.0), fill_a, fill_b, 1.0, None);
+        c.round_rect((bench_x0 as f32, b_y0 as f32, bench_x1 as f32, b_y1 as f32), p(14.0), rim_a, rim_b, 0.9, Some(hair));
+        c.text_mid((bench_x0 + bench_x1) / 2, (b_y0 + b_y1) / 2, bench_raw, bench_face, txt, true);
+        hits.shortcuts.push((Hit::Benchmark, [bench_x0.max(0) as u32, b_y0.max(0) as u32, bench_x1.max(0) as u32, b_y1.max(0) as u32]));
+    }
+    let hint_room = if g.dock { 0 } else { (if bench_fits { bench_x0 } else { end }) - sx1 - px(16.0) };
     // The keys' line in the room the search box leaves: smaller rather than cut, if it must.
     let hint_face = [15.0, 13.5, 12.0]
         .into_iter()

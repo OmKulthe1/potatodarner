@@ -669,6 +669,47 @@ impl Store {
         }
         gone
     }
+
+    /// Trims unshown VRAM textures to `max_vram` and L0 `beside` textures to `max_beside` independently,
+    /// so DXGI VRAM pressure does not evict warm L0 textures when physical RAM has headroom.
+    fn trim_split(&mut self, max_vram: u64, max_beside: u64) -> Vec<(Name, Key, Arc<Tex>)> {
+        let mut vram = self.kept_vram_bytes();
+        let mut beside = self.kept_bytes.saturating_sub(vram);
+        let mut drop_keys = Vec::new();
+        for (&since, &name) in &self.kept {
+            if vram <= max_vram && beside <= max_beside {
+                break;
+            }
+            let Some(s) = self.named.get(&name) else { continue };
+            if s.tex.is_beside() {
+                if beside > max_beside {
+                    beside = beside.saturating_sub(s.bytes);
+                    drop_keys.push((since, name));
+                }
+            } else if vram > max_vram {
+                vram = vram.saturating_sub(s.bytes);
+                drop_keys.push((since, name));
+            }
+        }
+        let mut gone = Vec::with_capacity(drop_keys.len());
+        for (since, name) in drop_keys {
+            self.kept.remove(&since);
+            if let Some(s) = self.named.remove(&name) {
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                gone.push((name, s.key, s.tex));
+            }
+        }
+        gone
+    }
+}
+
+/// Separate RAM-gated cap for unshown L0 `beside` textures so DXGI VRAM pressure does not thrash disk reads.
+fn l0_kept_cap(avail_phys: u64, avail_page: u64) -> u64 {
+    if avail_phys >= (512 << 20) && avail_page >= (4 << 30) {
+        (256 << 20).min(avail_phys / 4)
+    } else {
+        0
+    }
 }
 
 /// Computes how many idle bytes may remain after subtracting non-file VRAM consumers (`others`).
@@ -1797,7 +1838,9 @@ impl Files {
         let room = budget.map_or(0, |(room, _)| room);
         let headroom = self.counts.capture_bytes.load(Relaxed).min(capture_headroom(room));
         let most = most.min(promise::may_stay(kept_vram, spare)).saturating_sub(headroom);
-        let evicted = books.store.trim(most);
+        let (avail_phys, avail_page, _) = super::card::system_memory().unwrap_or((0, 0, 0));
+        let l0_cap = l0_kept_cap(avail_phys, avail_page);
+        let evicted = books.store.trim_split(most, l0_cap);
         self.counts.trimmed.fetch_add(evicted.len() as u64, Relaxed);
         let captures = self.take_evicted(&mut books, evicted, allowed, pressure, room, &mut released);
         books.store.host.publish();

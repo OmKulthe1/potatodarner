@@ -22,8 +22,11 @@ const FREE_MIN: u64 = 192 << 20;
 /// So much of the PC's memory, and of what Windows can promise of it, is left to others.
 const OTHERS: u64 = 2 << 30;
 /// Minimum free physical RAM required before spilling cold file textures to L0.
-/// Falling back to DEFAULT VRAM does not reduce WDDM commit charge; it only forces Windows to evict hot targets blindly.
 const PHYS_FLOOR: u64 = 256 << 20;
+/// Emergency floor used only when Windows is actively evicting VRAM and plenty of pagefile commit remains,
+/// since falling back to DEFAULT VRAM does not save commit charge and forces WDDM to evict hot targets.
+const PHYS_FLOOR_STRAINED: u64 = 128 << 20;
+const STRAINED_PAGE_MIN: u64 = 4 << 30;
 
 /// The game is to stay under so many MiB of the card's memory; none: under what Windows gives it. Counts at once.
 pub(crate) fn set_most(mib: Option<u64>) {
@@ -81,6 +84,13 @@ pub(super) fn ordinary() -> D3D12_HEAP_PROPERTIES {
 
 /// Whether `avail_phys` and `avail_page` have headroom for spilling `bytes` of cold file textures to L0.
 fn ordinary_has_for(bytes: u64, avail_phys: u64, avail_page: u64) -> bool {
+    ordinary_has_when(bytes, avail_phys, avail_page, false)
+}
+
+fn ordinary_has_when(bytes: u64, avail_phys: u64, avail_page: u64, vram_strayed: bool) -> bool {
+    if vram_strayed && avail_phys >= PHYS_FLOOR_STRAINED && avail_page >= bytes.saturating_add(STRAINED_PAGE_MIN) {
+        return true;
+    }
     avail_phys >= PHYS_FLOOR && avail_page >= bytes.saturating_add(OTHERS)
 }
 
@@ -92,7 +102,8 @@ pub(super) fn ordinary_has(bytes: u64) -> bool {
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut all) != 0).then_some(all)
     };
-    said.is_some_and(|all| ordinary_has_for(bytes, all.ullAvailPhys, all.ullAvailPageFile))
+    let strained = super::strayed::bytes() >= (64 << 20);
+    said.is_some_and(|all| ordinary_has_when(bytes, all.ullAvailPhys, all.ullAvailPageFile, strained))
 }
 
 #[cfg(test)]
@@ -121,5 +132,10 @@ mod tests {
         // Still blocks spill when physical RAM or commit is genuinely exhausted.
         assert!(!ordinary_has_for(16 * MIB, 128 * MIB, 8304 * MIB));
         assert!(!ordinary_has_for(16 * MIB, 4 * GIB, 2 * GIB));
+        // When Windows is already evicting VRAM and pagefile commit has >= 4 GiB, allow spill down to 128 MiB free RAM.
+        assert!(ordinary_has_when(16 * MIB, 171 * MIB, 9315 * MIB, true));
+        assert!(!ordinary_has_when(16 * MIB, 171 * MIB, 9315 * MIB, false));
+        assert!(!ordinary_has_when(16 * MIB, 96 * MIB, 9315 * MIB, true));
+        assert!(!ordinary_has_when(16 * MIB, 171 * MIB, 2 * GIB, true));
     }
 }

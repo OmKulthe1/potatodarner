@@ -350,6 +350,10 @@ pub(crate) struct Tracker {
     waiting_twins: Vec<u32>,
     /// What was written before must be seen by what comes.
     memory: bool,
+    /// `leave()` asked for a closing `SYNC_ALL` barrier that `emit()` has not flushed yet.
+    left_pending: bool,
+    /// `leave()` + `emit()` just flushed `SYNC_ALL` at the end of the previous list on this queue.
+    left_synced: bool,
     /// Scratch lists of barriers and batch coalescing, kept between emits to avoid per-batch heap allocs.
     before: Vec<D3D12_TEXTURE_BARRIER>,
     after: Vec<D3D12_TEXTURE_BARRIER>,
@@ -618,7 +622,8 @@ impl Tracker {
 
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
-        self.memory = true;
+        self.memory = !std::mem::take(&mut self.left_synced);
+        self.left_pending = false;
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         for state in self.states.values_mut() {
@@ -637,6 +642,7 @@ impl Tracker {
         self.waiting_twins.clear();
         self.settled = false;
         self.memory = true;
+        self.left_pending = true;
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
             Self::turn(&mut self.pending, &mut self.memory, &mut self.waiting_twins, state, whole, false, |_, _| Layout::Home);
@@ -651,6 +657,8 @@ impl Tracker {
         self.pending.batch = 0;
         self.waiting_twins.clear();
         self.memory = false;
+        self.left_pending = false;
+        self.left_synced = false;
     }
 
     /// The textures that left home in this segment.
@@ -663,6 +671,8 @@ impl Tracker {
         debug_assert!(self.states.values().all(|s| s.now.iter().all(|l| *l == Layout::Home) && s.handed_twins == [0, 0]));
         self.waiting_twins.clear();
         self.states.clear();
+        self.left_pending = false;
+        self.left_synced = false;
     }
 
     /// Promotes waiting subresources whose lazy twin was created between `state(..., true, true)` and `emit()` (e.g. inside `Views::own`).
@@ -712,8 +722,11 @@ impl Tracker {
         self.sync_twins();
         if self.pending.changes.is_empty() {
             if self.memory {
-                self.counts.emitted += u64::from(put(list, true, &[]));
+                let emitted = put(list, true, &[]);
+                self.counts.emitted += u64::from(emitted);
                 self.memory = false;
+                self.left_synced = emitted && std::mem::take(&mut self.left_pending);
+                self.left_pending = false;
                 self.pending.before.clear();
                 self.pending.batch = 0;
             }
@@ -767,6 +780,8 @@ impl Tracker {
         self.batch = batch;
         self.scratch = scratch;
         self.counts.textures += changes.len() as u64;
+        self.left_synced = self.memory && std::mem::take(&mut self.left_pending);
+        self.left_pending = false;
         self.memory = false;
         self.pending.batch = 0;
     }
@@ -1254,5 +1269,34 @@ mod tests {
         assert!(p.push(mk(Layout::Target, Layout::Home)));
         assert!(!p.push(mk(Layout::DepthRead, Layout::Home)));
         assert!(p.push(mk(Layout::Home, Layout::DepthRead)));
+    }
+
+    #[test]
+    fn enter_after_flushed_leave_skips_double_global_barrier() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut t = Tracker::default();
+        t.enter();
+        assert!(t.memory);
+        gpu.run(|l| {
+            t.emit(l);
+            let after_enter = t.counts.emitted;
+            t.leave();
+            assert!(t.memory && t.left_pending);
+            t.emit(l);
+            assert_eq!(t.counts.emitted, after_enter + 1);
+            assert!(t.left_synced);
+            // Next list right after flushed leave skips redundant SYNC_ALL.
+            t.enter();
+            assert!(!t.memory && !t.left_synced);
+            t.emit(l);
+            assert_eq!(t.counts.emitted, after_enter + 1);
+            // Segment boundary resets left_synced so new segment starts conservatively.
+            t.leave();
+            t.emit(l);
+            assert!(t.left_synced);
+            t.segment();
+            t.enter();
+            assert!(t.memory);
+        });
     }
 }

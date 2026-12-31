@@ -866,6 +866,7 @@
         "look.start.picture_preset.about": "Ustawia naraz rozdzielczość, konsolę, DLSS, ray tracing i światło: od Ultra wydajności (najwięcej klatek) do Maks. (najlepszy obraz). Do Wysokich włącznie ray tracing jest wyłączony: wnętrza wyglądają płasko, a podłogi nie odbijają. Włącz go potem, jeśli karta sobie z nim radzi. Lewo i prawo wybierają, Enter stosuje, Spacja cofa. Wiersz zmieniony potem daje Własne; wiersze ustalone zmienną zostają bez zmian.",
         "look.start.picture_preset.ask": "Naciśnij Enter, aby zastosować to ustawienie.",
         "look.start.picture_preset.custom": "Własne",
+        "look.start.picture_preset.series_s": "Native Series S",
         "look.start.picture_preset.done": "Ustawienie zastosowane: jego wiersze działają od następnego startu.",
         "look.start.picture_preset.high": "Wysokie",
         "look.start.picture_preset.label": "Ustawienia wstępne",

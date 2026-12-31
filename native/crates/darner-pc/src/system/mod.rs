@@ -49,7 +49,7 @@ pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use movies::libraries;
 pub(crate) use darner_core::patience::Patience;
-pub(crate) use saves::{roomy, settle as saves_settle};
+pub(crate) use saves::{roomy, set_read_only as set_saves_read_only, settle as saves_settle};
 pub(crate) use skip::skip_films;
 pub(crate) use threads::{hold_render_threads, somebody_waits};
 pub use window::Messages;

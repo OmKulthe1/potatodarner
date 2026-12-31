@@ -440,6 +440,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let last_vks = std::mem::replace(&mut s.menu.last_vks, raw_vks.to_vec());
     // F1's benchmark run (`super::bench_run`): its steps, and F1 or Esc cancels it.
     let fresh_keys: Vec<u8> = raw_vks.iter().copied().filter(|vk| !last_vks.contains(vk)).collect();
+    super::beach_bench::tick(s);
     if super::bench_run::tick(s, &fresh_keys, held & !s.menu.held) {
         s.menu.held = held;
         mouse::clear_menu_clicks();

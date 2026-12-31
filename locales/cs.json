@@ -866,6 +866,7 @@
         "look.start.picture_preset.about": "Mění profil konzole, rozlišení, DLSS, ray tracing a osvětlení. Šipkami vyberte předvolbu od Maximálního výkonu po Nejvyšší kvalitu. Až po Vysokou je ray tracing vypnutý: místnosti vypadají ploše a podlahy nezrcadlí. Pokud to karta zvládne, zapni ho potom. Enter ji použije, mezerník zruší výběr. Ruční úprava některé volby přepne předvolbu na Vlastní. Proměnné prostředí mají přednost.",
         "look.start.picture_preset.ask": "Stisknutím klávesy Enter použijete tuto předvolbu.",
         "look.start.picture_preset.custom": "Vlastní",
+        "look.start.picture_preset.series_s": "Native Series S",
         "look.start.picture_preset.done": "Předvolba byla použita. Změny se projeví při příštím spuštění.",
         "look.start.picture_preset.high": "Vysoká",
         "look.start.picture_preset.label": "Předvolba grafiky",

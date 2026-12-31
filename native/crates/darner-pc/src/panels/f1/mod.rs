@@ -9,6 +9,7 @@
 #![allow(clippy::all, reason = "Darner's sources as they are, so that what is changed there can be brought over")]
 mod advanced;
 pub(crate) mod base;
+mod beach_bench;
 mod bench_run;
 mod extra;
 mod file;

@@ -15,10 +15,18 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Nobody wrote it for so many frames: two minutes at thirty a second. (Frames and not a clock: while the game stands still, nothing grows old.)
+/// Nobody wrote it for so many frames: two minutes at thirty a second (halved to 60 s on small-VRAM cards under pressure).
 pub(super) const OLD: u32 = 3600;
-/// A picture of the frame's size that is none of the frame's is over with sooner: the frame's own are written in every one.
+/// A picture of the frame's size that is none of the frame's is over with sooner (halved on small-VRAM cards under pressure).
 pub(super) const OLD_PICTURE: u32 = 1200;
+
+pub(super) fn old_for(small_short: bool) -> u32 {
+    if small_short { OLD / 2 } else { OLD }
+}
+
+pub(super) fn old_picture_for(small_short: bool) -> u32 {
+    if small_short { OLD_PICTURE / 2 } else { OLD_PICTURE }
+}
 /// After so many frames they are looked for again (more often while the card is short of memory).
 const EVERY: u32 = 600;
 const EVERY_SHORT: u32 = 60;
@@ -88,8 +96,12 @@ impl Used {
     }
 }
 
+pub(super) fn is_old_for(last: u32, now: u32, old: u32) -> bool {
+    now.saturating_sub(last) >= old
+}
+
 pub(super) fn is_old(last: u32, now: u32) -> bool {
-    now.saturating_sub(last) >= OLD
+    is_old_for(last, now, old_for(super::card::small_vram() && super::card::short()))
 }
 
 /// A texture: where the engine has it in its memory (0: nobody knows), how much it takes there, its size, and when it was last written.
@@ -109,6 +121,11 @@ pub(super) struct Lies {
 ///
 /// All others may be read without being written: maps of shadows and of the world are.
 pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
+    let small_short = super::card::small_vram() && super::card::short();
+    over_with_limits(all, now, old_for(small_short), old_picture_for(small_short))
+}
+
+fn over_with_limits(all: &[Lies], now: u32, old: u32, old_picture: u32) -> Vec<bool> {
     let mut sizes: Vec<([u64; 2], usize)> = Vec::new();
     for l in all.iter().filter(|l| l.size[0] >= WIDE && l.size[0] != l.size[1] && now.saturating_sub(l.last) < LATELY) {
         match sizes.iter_mut().find(|(size, _)| *size == rounded(l.size)) {
@@ -118,7 +135,7 @@ pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
     }
     let picture = |l: &Lies| l.size[0] != l.size[1] && sizes.iter().any(|&(size, n)| size == rounded(l.size) && n >= PICTURES);
     let over = |l: &Lies| l.at != 0 && all.iter().any(|o| o.last > l.last && o.at != 0 && o.at < l.at.saturating_add(l.bytes) && l.at < o.at.saturating_add(o.bytes));
-    all.iter().map(|l| (now.saturating_sub(l.last) >= OLD_PICTURE && picture(l)) || (is_old(l.last, now) && over(l))).collect()
+    all.iter().map(|l| (now.saturating_sub(l.last) >= old_picture && picture(l)) || (is_old_for(l.last, now, old) && over(l))).collect()
 }
 
 /// These count least when the card has not enough for everybody, or as much as others that are drawn into.
@@ -203,5 +220,16 @@ mod tests {
         assert!(!used.again() && !used.is_least());
         assert!(used.goes_first() && !used.goes_first() && used.is_least());
         assert!(used.again() && !used.again() && !used.is_least());
+    }
+
+    #[test]
+    fn small_vram_short_halves_stale_demotion_windows() {
+        assert_eq!((old_for(false), old_picture_for(false)), (OLD, OLD_PICTURE));
+        assert_eq!((old_for(true), old_picture_for(true)), (OLD / 2, OLD_PICTURE / 2));
+        let half_720p = [428, 240];
+        let mut all = vec![lies(0, half_720p, 1); PICTURES];
+        all.push(lies(0, half_720p, OLD_PICTURE / 2));
+        assert!(!over_with_limits(&all, NOW_IS, OLD, OLD_PICTURE)[PICTURES]);
+        assert!(over_with_limits(&all, NOW_IS, OLD / 2, OLD_PICTURE / 2)[PICTURES]);
     }
 }

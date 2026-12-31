@@ -52,6 +52,21 @@ static LINE: Line = Line { turns: Mutex::new((0, 0)), moved: Condvar::new() };
 struct Ticket(u64);
 struct Turn;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables benchmark read-only save protection.
+/// When enabled, `write_async` and `remove_async` complete cleanly without touching disk.
+pub fn set_read_only(on: bool) {
+    READ_ONLY.store(on, Ordering::SeqCst);
+}
+
+/// Returns whether save writes and deletes are currently blocked (e.g. during a benchmark).
+pub fn is_read_only() -> bool {
+    READ_ONLY.load(Ordering::SeqCst)
+}
+
 fn ticket() -> Ticket {
     let mut turns = lock(&LINE.turns);
     turns.0 += 1;
@@ -621,6 +636,10 @@ pub(super) extern "system" fn remove_async(store: *const Store, name: *const c_c
     // SAFETY: the game's handle.
     let gone = unsafe { held(store) }.and_then(|store| {
         let name = slot_name(name)?;
+        if is_read_only() {
+            tracing::info!("saves: benchmark read-only mode blocked removal of {name}");
+            return Ok(());
+        }
         let _turn = turn();
         let gone = remove(&store.root, &name);
         tracing::info!("saves: {name} removed: {gone:?}");
@@ -837,6 +856,12 @@ pub(super) extern "system" fn write_async(update: *const Arc<Update>, block: *mu
         Err(e) => return e,
     };
     call.take();
+    if is_read_only() {
+        let bytes: usize = update.changes.iter().filter_map(|(_, bytes)| bytes.as_ref().map(Vec::len)).sum();
+        tracing::info!("saves: benchmark read-only mode blocked write to {} ({} parts, {bytes} bytes)", update.name, update.changes.len());
+        call.finish(Ok(Outcome::nothing()));
+        return S_OK;
+    }
     let (asked, ticket) = (Instant::now(), ticket());
     tasks::on_the_pool(Box::new(move || {
         let done = {
@@ -1234,5 +1259,37 @@ mod tests {
             assert!(new == old, "{}", saved.name);
             println!("{}: {} parts, {} bytes, alike{}", saved.name, saved.parts.len(), saved.bytes(), if counted { "" } else { ", and counted now" });
         }
+    }
+
+    #[test]
+    fn read_only_mode_blocks_writes_and_deletes_without_touching_disk() {
+        let folder = Folder::new();
+        let store = Box::into_raw(Box::new(Store { root: folder.0.clone() }));
+        let name = std::ffi::CString::new("bench_slot").unwrap();
+        let update = Box::into_raw(Box::new(Arc::new(Update {
+            root: folder.0.clone(),
+            name: "bench_slot".into(),
+            shown: None,
+            changes: vec![("main".into(), Some(vec![42u8; 32]))],
+        })));
+        let blk = block(std::ptr::null(), std::ptr::null_mut(), None);
+        set_read_only(true);
+        assert!(is_read_only());
+        assert_eq!(write_async(update, blk), S_OK);
+        assert_eq!(plain_answer(blk), S_OK);
+        assert!(listed(&folder.0).is_empty(), "read-only mode must not create saves on disk");
+        assert_eq!(remove_async(store, name.as_ptr(), blk), S_OK);
+        assert_eq!(plain_answer(blk), S_OK);
+        set_read_only(false);
+        assert!(!is_read_only());
+        // After restoring read/write mode, writes persist normally.
+        assert_eq!(write_async(update, blk), S_OK);
+        assert!(settle(Duration::from_secs(5)));
+        assert_eq!(plain_answer(blk), S_OK);
+        assert_eq!(listed(&folder.0).len(), 1);
+        close_update(update);
+        close_store(store);
+        // SAFETY: test's own block.
+        drop(unsafe { Box::from_raw(blk) });
     }
 }

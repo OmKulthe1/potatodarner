@@ -867,6 +867,7 @@
         "look.start.picture_preset.about": "Çözünürlük, konsol, DLSS, ışın izleme ve ışığı birlikte ayarlar: Ultra performanstan (en çok kare) Maks.'a (en iyi görüntü). Yüksek dahil ona kadar ışın izleme kapalıdır: iç mekânlar düz görünür, zeminler yansıtmaz. Kartın kaldırıyorsa sonra aç. Sol ve sağ seçer, Enter uygular, Boşluk geri alır. Sonra değiştirilen bir satır onu Özel yapar; bir değişkenin sabitlediği satırlar olduğu gibi kalır.",
         "look.start.picture_preset.ask": "Bu ön ayarı uygulamak için Enter'a basın.",
         "look.start.picture_preset.custom": "Özel",
+        "look.start.picture_preset.series_s": "Native Series S",
         "look.start.picture_preset.done": "Ön ayar uygulandı: satırları bir sonraki başlatmada geçerli olur.",
         "look.start.picture_preset.high": "Yüksek",
         "look.start.picture_preset.label": "Ön ayarlar",

@@ -28,6 +28,85 @@ pub(super) const PRESET: &str = "picture_preset";
 /// The preset key for the tuned 4 GB VRAM preset (includes engine tweaks).
 const FOUR_GB: &str = "4gb";
 
+/// The preset key for the native Series S console defaults preset.
+const SERIES_S: &str = "series_s";
+
+/// Restores native Series S console defaults (1920x1080 output, title's own TAAU at 1280x720,
+/// hardware RT default, and resets all 42 `[untested]` engine tweaks left by `4gb`).
+const NATIVE_SERIES_S_SETS: &[Set] = &[
+    Set::Console(true),
+    // [picture]
+    Set::Opt("resolution", "1920x1080"),
+    Set::Opt("upscaler", "off"),
+    Set::Opt("upscaler_mode", "quality"),
+    Set::Opt("scaling_mode", "default"),
+    Set::Opt("upscaler_sharpening", "default"),
+    Set::Opt("frame_rate", "default"),
+    Set::Opt("frame_generation", "off"),
+    Set::Opt("frame_generator", "default"),
+    Set::Opt("reflex", "default"),
+    Set::Opt("nvapi_cvv", "off"),
+    Set::Opt("texture_detail", "full"),
+    Set::Opt("draw_distance", "default"),
+    Set::Opt("crowd_density", "default"),
+    Set::Opt("traffic_density", "default"),
+    Set::Opt("car_detail_distance", "default"),
+    // Start / lighting / RT switches
+    Set::Start("DARNER_MENU_RT", "hardware"),
+    Set::Start("DARNER_RR", "0"),
+    Set::Start("DARNER_DISTANT_RT_SHADOWS", "1"),
+    Set::Start("DARNER_WATER_LIGHT", "1"),
+    Set::Start("DARNER_LEAVE_OUT", ""),
+    Set::Start("DARNER_AMBIENT", "0.8"),
+    Set::Start("DARNER_AMBIENT_SPECULAR", "0"),
+    Set::Start("DARNER_AMBIENT_AIR", "1"),
+    Set::Start("DARNER_WEATHER", "game"),
+    Set::Start("DARNER_SKIP_BINK", "0"),
+    // Reset all [untested] engine tweaks back to the title's own Series S defaults
+    Set::Opt("directional_shadow_quality", "default"),
+    Set::Opt("global_illumination_quality", "default"),
+    Set::Opt("lighting_quality", "default"),
+    Set::Opt("mirror_quality", "default"),
+    Set::Opt("particle_quality", "default"),
+    Set::Opt("reflection_quality", "default"),
+    Set::Opt("subsurface_scatter_quality", "default"),
+    Set::Opt("texture_quality", "default"),
+    Set::Opt("volumetrics_quality", "default"),
+    Set::Opt("volumetrics_lighting_quality", "default"),
+    Set::Opt("volumetrics_raymarch_quality", "default"),
+    Set::Opt("water_quality", "default"),
+    Set::Opt("water_lighting_quality", "default"),
+    Set::Opt("water_reflection_res_x", "default"),
+    Set::Opt("water_reflection_res_y", "default"),
+    Set::Opt("water_reflection_ssr", "default"),
+    Set::Opt("water_simulation_quality", "default"),
+    Set::Opt("water_surface_wave_sim_quality", "default"),
+    Set::Opt("alpha_transmission", "default"),
+    Set::Opt("decal_quality", "default"),
+    Set::Opt("decoration_texture_shift", "default"),
+    Set::Opt("deepsurface_quality", "default"),
+    Set::Opt("grass_lod", "default"),
+    Set::Opt("object_detail_distance", "default"),
+    Set::Opt("texture_distance_all", "default"),
+    Set::Opt("texture_distance_low_mat", "default"),
+    Set::Opt("texture_distance_buildings", "default"),
+    Set::Opt("texture_distance_objects", "default"),
+    Set::Opt("texture_distance_hd_models", "default"),
+    Set::Opt("texture_distance_lone_hd", "default"),
+    Set::Opt("texture_distance_distant", "default"),
+    Set::Opt("texture_distance_far_1", "default"),
+    Set::Opt("texture_distance_far_2", "default"),
+    Set::Opt("texture_distance_far_3", "default"),
+    Set::Opt("texture_distance_far_4", "default"),
+    Set::Opt("small_cull_threshold", "default"),
+    Set::Opt("people_texture_limit", "default"),
+    Set::Opt("people_props_texture_limit", "default"),
+    Set::Opt("rt_dynamic_shadows", "default"),
+    Set::Opt("shadow_particle_shadows", "default"),
+    Set::Opt("shadow_soft_shadows", "default"),
+    Set::Opt("vehicle_hd_count", "default"),
+];
+
 /// Full settings applied by the `4gb` ("4GB settings") preset, matching the tuned
 /// 4 GB VRAM profile (picture, upscaler, ray tracing, world density, and engine tweaks).
 const FOUR_GB_SETS: &[Set] = &[
@@ -101,10 +180,13 @@ const FOUR_GB_SETS: &[Set] = &[
     Set::Opt("vehicle_hd_count", "0"),
 ];
 
-/// Returns the list of `Set` actions for a named preset (`"4gb"` or one of `PRESETS`).
+/// Returns the list of `Set` actions for a named preset (`"4gb"`, `"series_s"`, or one of `PRESETS`).
 fn preset_sets(name: &str) -> Option<Vec<Set>> {
     if name == FOUR_GB {
         return Some(FOUR_GB_SETS.to_vec());
+    }
+    if name == SERIES_S {
+        return Some(NATIVE_SERIES_S_SETS.to_vec());
     }
     PRESETS.iter().find(|(n, _)| *n == name).map(|(_, p)| p.sets())
 }
@@ -377,5 +459,41 @@ mod tests {
         assert!(sets.contains(&Set::Start("DARNER_WATER_LIGHT", "0")));
         assert!(sets.contains(&Set::Start("DARNER_AMBIENT_AIR", "0.5")));
         assert!(preset_sets("custom").is_none());
+    }
+
+    #[test]
+    fn native_series_s_preset_restores_console_defaults_after_four_gb() {
+        let sets = preset_sets(SERIES_S).expect("series_s preset exists");
+        assert!(sets.contains(&Set::Console(true)));
+        assert!(sets.contains(&Set::Opt("resolution", "1920x1080")));
+        assert!(sets.contains(&Set::Opt("upscaler", "off")));
+        assert!(sets.contains(&Set::Opt("upscaler_mode", "quality")));
+        assert!(!sets.contains(&Set::Opt("upscaler_mode", "native")));
+        assert!(sets.contains(&Set::Opt("frame_generation", "off")));
+        assert!(sets.contains(&Set::Opt("nvapi_cvv", "off")));
+        assert!(sets.contains(&Set::Opt("texture_detail", "full")));
+        assert!(sets.contains(&Set::Opt("draw_distance", "default")));
+        assert!(sets.contains(&Set::Start("DARNER_MENU_RT", "hardware")));
+        assert!(sets.contains(&Set::Start("DARNER_RR", "0")));
+        assert!(sets.contains(&Set::Start("DARNER_WEATHER", "game")));
+        assert!(sets.contains(&Set::Start("DARNER_SKIP_BINK", "0")));
+        // Sequence check: switching 4gb -> series_s must override every active 4gb key.
+        for s in FOUR_GB_SETS {
+            match *s {
+                Set::Opt("ray_reconstruction" | "neural_rendering", _) => {}
+                Set::Opt(key, _) => assert!(sets.iter().any(|x| matches!(x, Set::Opt(k, _) if *k == key)), "missing opt reset for {key}"),
+                Set::Start(var, _) => assert!(sets.iter().any(|x| matches!(x, Set::Start(v, _) if *v == var)), "missing start reset for {var}"),
+                Set::Console(_) => assert!(sets.contains(&Set::Console(true))),
+            }
+        }
+        // Every start switch in series_s must resolve to a valid menu value.
+        for s in &sets {
+            if let Set::Start(var, val) = *s {
+                assert!(start_of(var, val).is_some(), "invalid start value {var}={val}");
+            }
+        }
+        // The presets row itself exposes `series_s`.
+        let row = extra::start(PRESET).expect("picture_preset row exists");
+        assert!(STARTS[row].values.contains(&(SERIES_S, "look.start.picture_preset.series_s")));
     }
 }

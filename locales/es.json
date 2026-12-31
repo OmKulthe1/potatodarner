@@ -868,6 +868,7 @@
         "look.start.picture_preset.about": "Fija a la vez resolución, consola, DLSS, trazado de rayos y luz: de Ultra rendimiento (más fotogramas) a Máx. (mejor imagen). Hasta Alto incluido, el trazado de rayos está desactivado: los interiores se ven planos y los suelos no reflejan. Actívalo después si tu tarjeta puede con él. Izquierda y derecha eligen, Intro lo aplica, Espacio vuelve atrás. Una fila cambiada después lo deja en Personalizado; las filas que fija una variable no cambian.",
         "look.start.picture_preset.ask": "Pulsa Intro para aplicar este preajuste.",
         "look.start.picture_preset.custom": "Personalizado",
+        "look.start.picture_preset.series_s": "Native Series S",
         "look.start.picture_preset.done": "Preajuste aplicado: sus filas se aplican en el próximo inicio.",
         "look.start.picture_preset.high": "Alto",
         "look.start.picture_preset.label": "Preajustes",

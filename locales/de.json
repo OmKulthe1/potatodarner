@@ -870,6 +870,7 @@
         "look.start.picture_preset.about": "Setzt Auflösung, Konsole, DLSS, Raytracing und Licht auf einmal: Ultra-Leistung (meiste Bilder) bis Max (bestes Bild). Bis einschließlich Hoch ist Raytracing aus: Räume wirken flach und Böden spiegeln nicht. Schalte es danach ein, wenn deine Karte es schafft. Links und rechts wählen, Enter wendet an, Leertaste geht zurück. Eine danach geänderte Zeile macht daraus Eigene; von einer Variablen festgelegte Zeilen bleiben, wie sie sind.",
         "look.start.picture_preset.ask": "Enter drücken, um diese Voreinstellung anzuwenden.",
         "look.start.picture_preset.custom": "Eigene",
+        "look.start.picture_preset.series_s": "Native Series S",
         "look.start.picture_preset.done": "Voreinstellung angewendet: ihre Zeilen gelten ab dem nächsten Start.",
         "look.start.picture_preset.high": "Hoch",
         "look.start.picture_preset.label": "Voreinstellungen",

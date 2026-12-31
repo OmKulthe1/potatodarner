@@ -81,12 +81,13 @@ fn needs_copy_barrier(written_in_list: &mut Vec<usize>, old: usize) -> bool {
     }
 }
 
-/// Credits freed DEFAULT-heap bytes back to `left` unless `left` is still the `i64::MAX` sentinel.
+/// Credits freed DEFAULT-heap bytes back to `left` without flipping a negative budget positive on an unconfirmed tick
+/// (prevents spurious extra spills while waiting for DXGI `budget()` to confirm restore headroom).
 fn credit_left_atomic(left: &AtomicI64, bytes: u64) {
     if bytes == 0 {
         return;
     }
-    let _ = left.fetch_update(Relaxed, Relaxed, |v| (v != i64::MAX).then(|| v.saturating_add(bytes as i64)));
+    let _ = left.fetch_update(Relaxed, Relaxed, |v| (v != i64::MAX && v < 0).then(|| v.saturating_add(bytes as i64).min(0)));
 }
 /// Bytes of one buffer of rows kept for the RAM-VRAM cache (GPU-visible system memory).
 const SNAPSHOT_CHUNK: u64 = 16 << 20;
@@ -853,10 +854,19 @@ impl Card {
                 }
             } else {
                 self.counts.l0_skipped.fetch_add(1, Relaxed);
-                static WARNED_MEM: AtomicBool = AtomicBool::new(false);
-                if !WARNED_MEM.swap(true, Relaxed) {
+                static WARNED_MEM: Mutex<Option<Instant>> = Mutex::new(None);
+                let should_warn = {
+                    let mut last = lock(&WARNED_MEM);
+                    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                        *last = Some(Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_warn {
                     let (phys, page, _) = super::card::system_memory().unwrap_or((0, 0, 0));
-                    tracing::warn!(size_mib = size >> 20, avail_phys_mib = phys >> 20, avail_page_mib = page >> 20, "PC renderer: L0 spill skipped for low RAM/commit");
+                    tracing::warn!(size_mib = size >> 20, avail_phys_mib = phys >> 20, avail_page_mib = page >> 20, skipped = self.counts.l0_skipped.load(Relaxed), "PC renderer: L0 spill skipped for low RAM/commit");
                 }
                 None
             }
@@ -1502,7 +1512,7 @@ impl Card {
         let l0_skipped = n(&c.l0_skipped);
         let l0_note = if l0_skipped > 0 { format!(" ({l0_skipped} spills skipped)") } else { String::new() };
         format!(
-            "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
+            "{} textures there with {} MiB total (incl. beside) in {heaps} heaps and {small} small ones ({} MiB on card, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card{l0_note}, {} MiB moved out by Windows; \
              GPU-visible snapshots {} MiB ({} MiB used)",
             n(&c.alive),
@@ -1929,6 +1939,8 @@ impl Worker {
                     }
                 }
             }
+            // Release DEFAULT heaps *before* crediting `left` (capped at 0 so only DXGI `budget()` initiates restores).
+            drop(gone.drain(..));
             credit_left_atomic(&card.left, freed_vram);
             card.choose();
         }
@@ -2643,6 +2655,9 @@ mod tests {
         credit_left_atomic(&left, 16 << 20);
         assert_eq!(left.load(Relaxed), i64::MAX);
         left.store(-(16 << 20), Relaxed);
+        credit_left_atomic(&left, 32 << 20);
+        // Capped at 0 so freeing slabs stops spurious extra spills without triggering an unconfirmed restore.
+        assert_eq!(left.load(Relaxed), 0);
         credit_left_atomic(&left, 16 << 20);
         assert_eq!(left.load(Relaxed), 0);
 

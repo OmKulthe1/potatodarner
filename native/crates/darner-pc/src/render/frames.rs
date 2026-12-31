@@ -278,6 +278,22 @@ pub fn last_minute() -> Vec<f32> {
     SHOWN.last_minute()
 }
 
+/// Current monotonic index of presented frames (for lossless delta collection in benchmarks).
+pub fn cursor() -> u64 {
+    SHOWN.all.load(Relaxed)
+}
+
+/// Frame times in milliseconds recorded since `*last`, advancing `*last` to the latest frame.
+pub fn since(last: &mut u64) -> Vec<f32> {
+    let all = SHOWN.all.load(Relaxed);
+    let start = (*last).max(all.saturating_sub(SHOWN.took.len() as u64 - 1)).max(1);
+    *last = all;
+    if start >= all {
+        return Vec::new();
+    }
+    (start..all).map(|n| ms(SHOWN.took[n as usize % SHOWN.took.len()].load(Relaxed))).collect()
+}
+
 /// How fast frames come.
 struct Rate {
     since: Instant,

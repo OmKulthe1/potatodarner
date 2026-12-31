@@ -2256,7 +2256,7 @@ fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
                 changed = true;
             }
         }
-        Some(target @ (dmenu::Hit::Optimize | dmenu::Hit::More | dmenu::Hit::Bar(BarSpot::Zip | BarSpot::Close | BarSpot::Save | BarSpot::SaveMore | BarSpot::Menu(_))))
+        Some(target @ (dmenu::Hit::Benchmark | dmenu::Hit::Optimize | dmenu::Hit::More | dmenu::Hit::Bar(BarSpot::Zip | BarSpot::Close | BarSpot::Save | BarSpot::SaveMore | BarSpot::Menu(_))))
             if !s.menu.look.expert && s.menu.look.bar.is_none() && !searching(s) => {
                 changed |= s.menu.look.shortcut != Some(target);
                 s.menu.look.shortcut = Some(target);
@@ -2323,10 +2323,13 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
     s.menu.look.shortcut = None;
     if studio::active(s){studio::click(s,hit);return}
     if matches!(hit,dmenu::Hit::More|dmenu::Hit::Optimize) && (super::tools::list_open() || searching(s)) {return}
-    if super::tools::list_open() && matches!(hit, dmenu::Hit::Expert | dmenu::Hit::Search | dmenu::Hit::Preset(_) | dmenu::Hit::Optimize) {
+    if super::tools::list_open() && matches!(hit, dmenu::Hit::Expert | dmenu::Hit::Benchmark | dmenu::Hit::Search | dmenu::Hit::Preset(_) | dmenu::Hit::Optimize) {
         return;
     }
     match hit {
+        dmenu::Hit::Benchmark => {
+            super::beach_bench::toggle(s);
+        }
         dmenu::Hit::Expert => {
             let place = &mut s.menu.look;
             place.expert = !place.expert;
@@ -2605,7 +2608,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     // The header and compact footer use the same action targets as mouse clicks.
     let quick = tabs[tab].name == QUICK && !searching(s);
     if let Some(target) = s.menu.look.shortcut.take() {
-        use dmenu::Hit::{Bar, Expert, Optimize};
+        use dmenu::Hit::{Bar, Benchmark, Expert, Optimize};
         let footer = footer();
         if act & CONFIRM != 0 {
             click(s, target);
@@ -2618,11 +2621,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         } else if act & BACK != 0 {
             // Restore the row that had focus before leaving the list.
         } else if act & UP != 0 {
-            // Up from the list's head goes to the Expert switch in the header, and up from
+            // Up from the list's head goes to the Benchmark / Expert buttons in the header, and up from
             // the switch to the bar or footer (the old wrap from the top).
             match target {
                 Optimize => s.menu.look.shortcut = Some(Expert),
-                Expert => enter_bar(s, true),
+                Benchmark | Expert => enter_bar(s, true),
                 _ => s.menu.look.row[tab] = list.len().saturating_sub(1),
             }
         } else if act & DOWN != 0 {
@@ -2631,11 +2634,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.look.shortcut = Some(Optimize);
             }
         } else {
-            let next = footer.iter().position(|&x| x == target).map(|i| {
-                if act & LEFT != 0 { footer[i.saturating_sub(1)] }
-                else if act & RIGHT != 0 { footer[(i+1).min(footer.len() - 1)] }
-                else { target }
-            });
+            let next = match (target, act & LEFT != 0, act & RIGHT != 0) {
+                (Expert, true, _) => Some(Benchmark),
+                (Benchmark, _, true) => Some(Expert),
+                _ => footer.iter().position(|&x| x == target).map(|i| {
+                    if act & LEFT != 0 { footer[i.saturating_sub(1)] }
+                    else if act & RIGHT != 0 { footer[(i+1).min(footer.len() - 1)] }
+                    else { target }
+                }),
+            };
             s.menu.look.shortcut = Some(next.unwrap_or(target));
         }
         return;
@@ -4019,6 +4026,10 @@ fn view(s: &State) -> View {
     }
     if let Some(target) = s.menu.look.shortcut {
         let (name, help) = match target {
+            dmenu::Hit::Benchmark => (
+                "Ocean Beach Benchmark",
+                "Teleports to the heavy Ocean Beach corridor (x=2166..2175, y=84..392), spawns a vehicle, blocks all disk save writes/deletes while active, and logs 30 s of frame times, 1%/0.1% lows, VRAM, and RAM to %LOCALAPPDATA%\\darner\\logs\\benchmark-ocean-beach-*.log. Click again while running to stop.",
+            ),
             dmenu::Hit::Optimize => ("Auto Optimize", "Choose a graphics goal or test which quality setting can hold 30 FPS."),
             dmenu::Hit::More => ("More actions", "Open the settings advisor, profiles, history and other tools."),
             dmenu::Hit::Bar(BarSpot::Zip) => (t("look.zip_logs.label"), t("look.zip_logs.about")),
@@ -4311,6 +4322,8 @@ fn darner_view(v: &View) -> dmenu::MenuView {
         expert: v.expert,
         expert_label: t("look.simple.expert").to_owned(),
         optimize_label: t("look.simple.optimize").to_owned(),
+        benchmark_active: super::beach_bench::active(),
+        benchmark_label: if super::beach_bench::active() { "Stop bench".to_owned() } else { "Benchmark".to_owned() },
         presets: v.presets.clone(),
         title: v.title.clone(),
         hint,

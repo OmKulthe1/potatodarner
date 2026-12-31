@@ -40,7 +40,7 @@ pub(crate) mod gpu {
     use std::sync::atomic::Ordering::*;
 
     /// Release version displayed in the PotatoDarner F1 settings menu and footer.
-    pub(crate) const RELEASE: &str = "v0.1.4";
+    pub(crate) const RELEASE: &str = "v0.1.5";
 
     pub(crate) fn build_name() -> &'static str {
         static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();

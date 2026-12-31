@@ -137,6 +137,32 @@ impl Mapped {
         }
     }
 
+    /// System-RAM write-combined upload buffer for write-only CPU->GPU copy sources (keeps scarce VRAM free on 4 GB cards).
+    pub(crate) fn new_upload(device: &ID3D12Device, bytes: u64) -> Result<Mapped, String> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed UPLOAD buffer creation, mapped for its lifetime.
+        unsafe {
+            device
+                .CreateCommittedResource(&props, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r)
+                .map_err(err("an upload buffer"))?;
+            let resource = r.ok_or("no upload buffer")?;
+            let mut cpu = std::ptr::null_mut();
+            resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
+            Ok(Mapped { va: resource.GetGPUVirtualAddress(), cpu: cpu as usize, resource, bytes, short: 0 })
+        }
+    }
+
     #[inline]
     pub(crate) fn put(&self, entry: u32, word: u32) {
         debug_assert!(u64::from(entry) * 4 < self.bytes);

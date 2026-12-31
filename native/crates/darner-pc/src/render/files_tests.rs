@@ -1004,3 +1004,13 @@ fn trim_allowance_excludes_beside_ram_from_vram_usage() {
     // Mixing `kept_beside` into `kept_vram` would under-count `others` and inflate the allowance.
     assert!(trim_allowance(budget, used, spare, kept_vram + kept_beside, beside) > expected);
 }
+
+#[test]
+fn l0_kept_cap_scales_with_free_ram_and_drains_below_floor() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    assert_eq!(l0_kept_cap(1398 * MIB, 7869 * MIB), 256 * MIB);
+    assert_eq!(l0_kept_cap(600 * MIB, 5 * GIB), 150 * MIB);
+    assert_eq!(l0_kept_cap(511 * MIB, 8 * GIB), 0);
+    assert_eq!(l0_kept_cap(2 * GIB, 3 * GIB), 0);
+}
