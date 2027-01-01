@@ -1009,8 +1009,9 @@ fn trim_allowance_excludes_beside_ram_from_vram_usage() {
 fn l0_kept_cap_scales_with_free_ram_and_drains_below_floor() {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
-    assert_eq!(l0_kept_cap(1398 * MIB, 7869 * MIB), 256 * MIB);
-    assert_eq!(l0_kept_cap(600 * MIB, 5 * GIB), 150 * MIB);
-    assert_eq!(l0_kept_cap(511 * MIB, 8 * GIB), 0);
-    assert_eq!(l0_kept_cap(2 * GIB, 3 * GIB), 0);
+    assert_eq!(l0_kept_cap(1398 * MIB, 7869 * MIB, false), 256 * MIB);
+    assert_eq!(l0_kept_cap(600 * MIB, 5 * GIB, false), 150 * MIB);
+    assert_eq!(l0_kept_cap(1398 * MIB, 7869 * MIB, true), 0);
+    assert_eq!(l0_kept_cap(511 * MIB, 8 * GIB, false), 0);
+    assert_eq!(l0_kept_cap(2 * GIB, 3 * GIB, false), 0);
 }

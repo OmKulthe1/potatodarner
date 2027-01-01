@@ -703,9 +703,9 @@ impl Store {
     }
 }
 
-/// Separate RAM-gated cap for unshown L0 `beside` textures so DXGI VRAM pressure does not thrash disk reads.
-fn l0_kept_cap(avail_phys: u64, avail_page: u64) -> u64 {
-    if avail_phys >= (512 << 20) && avail_page >= (4 << 30) {
+/// Separate RAM-gated cap for unshown L0 `beside` textures; drops to 0 while VRAM is short so idle L0 textures do not starve active spills on 16 GB RAM.
+fn l0_kept_cap(avail_phys: u64, avail_page: u64, short: bool) -> u64 {
+    if !short && avail_phys >= (512 << 20) && avail_page >= (4 << 30) {
         (256 << 20).min(avail_phys / 4)
     } else {
         0
@@ -1716,9 +1716,16 @@ impl Files {
         self.ranks.join();
         super::strayed::begin(self.card.luid());
         let mut worker = Worker::default();
+        let mut budget_at: Option<Instant> = None;
         loop {
+            // Refresh DXGI budget before allocating heaps in a turn so sudden launch surges trigger L0 spilling within 32 ms.
+            if budget_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(32)) {
+                let _ = self.card.budget();
+                budget_at = Some(Instant::now());
+            }
             if worker.turn(&self.card, &mut |d| self.done(d)) {
                 self.trim();
+                budget_at = Some(Instant::now());
             }
             worker.wait(&self.card);
         }
@@ -1839,7 +1846,7 @@ impl Files {
         let headroom = self.counts.capture_bytes.load(Relaxed).min(capture_headroom(room));
         let most = most.min(promise::may_stay(kept_vram, spare)).saturating_sub(headroom);
         let (avail_phys, avail_page, _) = super::card::system_memory().unwrap_or((0, 0, 0));
-        let l0_cap = l0_kept_cap(avail_phys, avail_page);
+        let l0_cap = l0_kept_cap(avail_phys, avail_page, super::card::short());
         let evicted = books.store.trim_split(most, l0_cap);
         self.counts.trimmed.fetch_add(evicted.len() as u64, Relaxed);
         let captures = self.take_evicted(&mut books, evicted, allowed, pressure, room, &mut released);

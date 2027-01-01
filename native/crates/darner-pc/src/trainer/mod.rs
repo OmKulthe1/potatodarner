@@ -1358,6 +1358,24 @@ pub(crate) fn teleport_to(x: f32, y: f32, z: Option<f32>) {
     *TELEPORT_TO.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, z));
 }
 
+/// Drops any pending benchmark teleport or vehicle spawn request so a cancelled run never fires later.
+pub(crate) fn clear_benchmark_requests() {
+    *TELEPORT_TO.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    SPAWN.store(0, Ordering::Relaxed);
+    set_spawn_stage(None);
+}
+
+#[test]
+fn clear_benchmark_requests_drops_queued_teleport_and_spawn() {
+    teleport_to(2166.04, 84.0, Some(4.0));
+    SPAWN.store(0x006fb8715d528cae, Ordering::Relaxed);
+    set_spawn_stage(Some(SpawnStage::Asked));
+    clear_benchmark_requests();
+    assert!(TELEPORT_TO.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    assert_eq!(SPAWN.load(Ordering::Relaxed), 0);
+    assert!(spawn_stage().is_none());
+}
+
 /// From the input poll: the controls keys hold now (empty: none).
 pub fn hold_controls(controls: &[u32]) {
     let mut held = HELD_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());

@@ -133,20 +133,8 @@ struct Heap {
 
 /// Empty heaps above the reserve, regardless of their age.
 fn excess_heaps_for(empty: usize, small: bool, short: bool) -> usize {
-    let keep = if short { 8 } else if small { 12 } else { SPARE };
+    let keep = if short { 4 } else if small { 12 } else { SPARE };
     empty.saturating_sub(keep)
-}
-
-/// Grace check for releasing an empty dealt heap: while `short` and still within DXGI budget,
-/// wait 1 s so bursty streaming does not thrash `CreateHeap`/`UpdateTileMappings` pairs.
-fn short_heap_done(elapsed: std::time::Duration, short: bool, over_budget: bool, kept: std::time::Duration) -> bool {
-    if short && over_budget {
-        true
-    } else if short {
-        elapsed >= std::time::Duration::from_secs(1)
-    } else {
-        elapsed >= kept
-    }
 }
 
 #[cfg(test)]
@@ -157,7 +145,7 @@ fn excess_heaps(empty: usize) -> usize {
 /// Pre-allocation floor in granules; always stays at or below the empty-heap reserve so `frame()` and `heaps_go()` never thrash.
 fn low_for(small: bool, short: bool) -> usize {
     if short {
-        (3 << 20) / GRANULE as usize
+        (1536 << 10) / GRANULE as usize
     } else if small {
         (6 << 20) / GRANULE as usize
     } else {
@@ -1504,11 +1492,8 @@ impl Space {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         // (Counted once: there are thousands of heaps, and hundreds can run empty in one frame.)
         let mut empty = None;
-        let short = card::short();
-        let over_budget = short && card::memory_used().is_some_and(|[used, room]| used > room);
-        let kept = std::time::Duration::from_secs(5);
         while let Some(&(since, n, at)) = b.empty.front()
-            && (since + KEPT <= now || short_heap_done(at.elapsed(), short, over_budget, kept))
+            && (since + KEPT <= now || card::is_done_with(at))
         {
             b.empty.pop_front();
             // (Used again since: if it ran empty again, that is written down behind this one.)
@@ -1516,7 +1501,7 @@ impl Space {
                 continue;
             }
             let empty = empty.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
-            if excess_heaps_for(*empty, card::small_vram(), short) == 0 {
+            if excess_heaps_for(*empty, card::small_vram(), card::short()) == 0 {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1923,7 +1908,7 @@ impl Space {
         self.heap_of(self.heap_bytes, if self.copies { UNSEEN } else { UPLOAD }, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, true)
     }
 
-    fn heap_of(&self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, dealt: bool) -> Result<Heap, String> {
+    fn heap_of(&self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, _dealt: bool) -> Result<Heap, String> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: bytes,
             Properties: properties,
@@ -1940,12 +1925,10 @@ impl Space {
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
                 heap.ok_or("no heap")?
             };
+            // Keep all non-L0 buffer heaps at HIGH priority (`textures.rs` does not call `card::stays` on new RTs,
+            // so lowering dealt slabs to NORMAL let WDDM evict live buffers alongside file textures).
             if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
-                if dealt && card::small_vram() {
-                    card::stays_normal(&self.device, &heap);
-                } else {
-                    card::stays(&self.device, &heap, false);
-                }
+                card::stays(&self.device, &heap, false);
             }
             self.device
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
@@ -3337,16 +3320,13 @@ mod tests {
         const GIB: u64 = 1 << 30;
         assert_eq!(excess_heaps_for(48, false, false), 0);
         assert_eq!(excess_heaps_for(48, true, false), 36);
-        assert_eq!(excess_heaps_for(48, false, true), 40);
-        assert_eq!(excess_heaps_for(48, true, true), 40);
-        assert!(!short_heap_done(std::time::Duration::from_millis(500), true, false, std::time::Duration::from_secs(5)));
-        assert!(short_heap_done(std::time::Duration::from_secs(1), true, false, std::time::Duration::from_secs(5)));
-        assert!(short_heap_done(std::time::Duration::ZERO, true, true, std::time::Duration::from_secs(5)));
+        assert_eq!(excess_heaps_for(48, false, true), 44);
+        assert_eq!(excess_heaps_for(48, true, true), 44);
         // `low_for` must never exceed the empty-heap reserve (otherwise `frame()` re-allocates heaps `heaps_go()` just freed).
         let tiles_small = (HEAP_SMALL / GRANULE) as usize;
         assert!(low_for(true, false) <= 12 * tiles_small);
-        assert!(low_for(true, true) <= 8 * tiles_small);
-        assert!(low_for(false, true) < 8 * (HEAP / GRANULE) as usize);
+        assert!(low_for(true, true) < 4 * tiles_small);
+        assert!(low_for(false, true) < 4 * (HEAP / GRANULE) as usize);
         assert!(low_for(true, false) < low_for(false, false));
         assert_eq!(tried_for(3584 * MIB, 220 * MIB), 3584 * MIB / 4);
         assert_eq!(tried_for(100 * MIB, 220 * MIB), 220 * MIB);

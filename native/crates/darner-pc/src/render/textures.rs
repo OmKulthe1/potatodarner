@@ -34,6 +34,13 @@ const PC_FLAGS: u32 = 0xf;
 const FRAMES: u64 = 6;
 /// Of so many MiB made or given up in one frame the log hears.
 const MANY: u64 = 64;
+/// Set once scene render targets (`>= 512 MiB` or a `>= 256 MiB` creation burst) exist, so `< 5 GiB` cards
+/// keep extra startup headroom for `pictures anew` before letting `files` fill VRAM.
+static SCENE_READY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn scene_ready() -> bool {
+    SCENE_READY.load(Relaxed)
+}
 /// When so many bytes wait for their frames to pass, they go before the engine makes others ([`Textures::make_room`]).
 const WAITING: u64 = 256 << 20;
 const WAITING_SMALL: u64 = 64 << 20;
@@ -1022,6 +1029,9 @@ impl Textures {
         if made.max(given_up).max(freed) >= MANY {
             let memory = super::card::memory().map(super::card::memory_line).unwrap_or_default();
             tracing::info!("PC renderer: pictures anew in frame {}: {made} MiB made, {given_up} given up, {freed} freed; {memory}", self.frame.load(Relaxed));
+            if !SCENE_READY.load(Relaxed) && (made >= 256 || self.bytes_there() >= (512 << 20)) {
+                SCENE_READY.store(true, Relaxed);
+            }
         }
     }
 

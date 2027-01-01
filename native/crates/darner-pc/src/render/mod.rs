@@ -240,7 +240,11 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
     let [used, room] = card::memory_used()?;
     let later = handles::files().map_or(0, |files| files.kept_for_later());
-    Some((limit::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
+    let scene_ready = textures::scene_ready();
+    let left = limit::left_at([used.saturating_sub(later), room], scene_ready);
+    // Hold streamed budgets at their launch floor until scene render targets land on < 5 GiB cards.
+    let left = if !scene_ready && card::small_vram() { left.min(0) } else { left };
+    Some((left, limit::ordinary_has(0)))
 }
 
 /// The card's name.

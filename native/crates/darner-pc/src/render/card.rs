@@ -212,14 +212,14 @@ pub(super) fn reserve_for(room: u64) -> u64 {
     }
 }
 
-/// Free VRAM headroom before textures spilled beside the card move back in: 512 MiB on >= 10 GiB cards, 4% clamped to [96, 256] MiB below that
-/// (wider than single-frame 65-139 MiB texture bursts to avoid restore/spill ping-pong, while still tighter than adding 7.5% on top of `free_for`).
+/// Free VRAM headroom before textures spilled beside the card move back in: 512 MiB on >= 10 GiB cards, 7.5% clamped to [128, 512] MiB below that
+/// (restored to `v0.1.3` margin so launch/streaming bursts do not ping-pong between spill and restore).
 pub(super) fn comfort_for(room: u64) -> i64 {
     const COMFORT: u64 = 512 << 20;
     let bytes = if room >= LARGE_VRAM {
         COMFORT
     } else {
-        (room / 25).clamp(96 << 20, 256 << 20)
+        (room.saturating_mul(3) / 40).clamp(128 << 20, COMFORT)
     };
     bytes as i64
 }
@@ -249,14 +249,6 @@ pub(super) fn is_done_with(since: Instant) -> bool {
 pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
     let how = if above { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
     // SAFETY: a live heap; both lists live for the call. (If it fails the heap counts as others do.)
-    let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
-}
-
-/// Marks streamed/dealt buffer slabs at normal residency priority on constrained cards so WDDM
-/// evicts cold buffer slabs before active G-buffer/lighting render targets or RT BVHs.
-pub(super) fn stays_normal(device: &ID3D12Device, heap: &ID3D12Heap) {
-    let how = D3D12_RESIDENCY_PRIORITY_NORMAL;
-    // SAFETY: a live heap; both lists live for the call.
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
 }
 
@@ -561,10 +553,10 @@ mod tests {
         assert!(small_vram_for(b35) && !small_vram_for(6 * GIB) && !small_vram_for(0));
         assert_eq!(short_for(b35), b35 * 3 / 40);
         assert_eq!(reserve_for(b35), b35 / 10);
-        assert_eq!(comfort_for(b35), (b35 / 25) as i64);
-        assert!(reserve_for(b35) < 400 * MIB && short_for(b35) < 300 * MIB && comfort_for(b35) < 160 * MIB as i64);
+        assert_eq!(comfort_for(b35), (b35 * 3 / 40) as i64);
+        assert!(reserve_for(b35) < 400 * MIB && short_for(b35) < 300 * MIB);
         // Tiny budgets stay clamped at safe floors.
-        assert_eq!((short_for(GIB), reserve_for(GIB), comfort_for(GIB)), (192 * MIB, 256 * MIB, 96 * MIB as i64));
+        assert_eq!((short_for(GIB), reserve_for(GIB), comfort_for(GIB)), (192 * MIB, 256 * MIB, 128 * MIB as i64));
     }
 
     #[test]

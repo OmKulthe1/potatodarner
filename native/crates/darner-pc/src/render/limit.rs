@@ -23,9 +23,9 @@ const FREE_MIN: u64 = 192 << 20;
 const OTHERS: u64 = 2 << 30;
 /// Minimum free physical RAM required before spilling cold file textures to L0.
 const PHYS_FLOOR: u64 = 256 << 20;
-/// Emergency floor used only when Windows is actively evicting VRAM and plenty of pagefile commit remains,
-/// since falling back to DEFAULT VRAM does not save commit charge and forces WDDM to evict hot targets.
-const PHYS_FLOOR_STRAINED: u64 = 128 << 20;
+/// Emergency commit headroom required when VRAM is strained (short or actively evicted).
+/// Falling back to DEFAULT VRAM past budget does not save physical RAM or commit charge; Windows still backs
+/// and pages it out blindly, spiking LOCAL usage to 5+ GiB and faulting hundreds of thousands of pages.
 const STRAINED_PAGE_MIN: u64 = 4 << 30;
 
 /// The game is to stay under so many MiB of the card's memory; none: under what Windows gives it. Counts at once.
@@ -52,10 +52,24 @@ pub(crate) fn beside() -> bool {
     }
 }
 
+/// Extra startup reserve held on `< 5 GiB` cards until scene render targets (`pictures anew`, ~700-763 MiB) land,
+/// preventing `files` from filling VRAM right before the single-frame RT burst.
+const STARTUP_RESERVE_MAX: u64 = 1152 << 20;
+
 /// How much stays free under `room` before textures spill beside the card: 10%, at least 512 MiB on >= 10 GiB cards and at least 192 MiB below that.
 pub(super) fn free_for(room: u64) -> u64 {
     let floor = if room >= super::card::LARGE_VRAM { FREE } else { FREE_MIN };
     (room / 10).max(floor)
+}
+
+/// Startup-aware reserve: reserves up to `min(room / 3, 1152 MiB)` on `< 5 GiB` cards until scene render targets exist.
+pub(super) fn free_for_at(room: u64, scene_ready: bool) -> u64 {
+    let base = free_for(room);
+    if !scene_ready && super::card::small_vram_for(room) {
+        (room / 3).clamp(base, STARTUP_RESERVE_MAX)
+    } else {
+        base
+    }
 }
 
 /// Of so many bytes that there are, those the game may have.
@@ -69,6 +83,11 @@ pub(crate) fn of(bytes: u64) -> u64 {
 /// What is left until textures go beside the card (below nought: what is over), with `used` bytes of a limit of `room`.
 pub(super) fn left([used, room]: [u64; 2]) -> i64 {
     let line = room.saturating_sub(free_for(room));
+    line as i64 - used as i64
+}
+
+pub(super) fn left_at([used, room]: [u64; 2], scene_ready: bool) -> i64 {
+    let line = room.saturating_sub(free_for_at(room, scene_ready));
     line as i64 - used as i64
 }
 
@@ -87,11 +106,15 @@ fn ordinary_has_for(bytes: u64, avail_phys: u64, avail_page: u64) -> bool {
     ordinary_has_when(bytes, avail_phys, avail_page, false)
 }
 
-fn ordinary_has_when(bytes: u64, avail_phys: u64, avail_page: u64, vram_strayed: bool) -> bool {
-    if vram_strayed && avail_phys >= PHYS_FLOOR_STRAINED && avail_page >= bytes.saturating_add(STRAINED_PAGE_MIN) {
+fn ordinary_has_when(bytes: u64, avail_phys: u64, avail_page: u64, vram_strained: bool) -> bool {
+    if vram_strained && avail_page >= bytes.saturating_add(STRAINED_PAGE_MIN) {
         return true;
     }
     avail_phys >= PHYS_FLOOR && avail_page >= bytes.saturating_add(OTHERS)
+}
+
+fn is_vram_strained(strayed_bytes: u64, mem: Option<[u64; 2]>) -> bool {
+    strayed_bytes >= (64 << 20) || mem.is_some_and(|[used, room]| used + super::card::short_for(room) > room)
 }
 
 /// Whether the PC has so many bytes of its memory for the card, with enough commit left for everybody else.
@@ -102,7 +125,7 @@ pub(super) fn ordinary_has(bytes: u64) -> bool {
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut all) != 0).then_some(all)
     };
-    let strained = super::strayed::bytes() >= (64 << 20);
+    let strained = is_vram_strained(super::strayed::bytes(), super::card::memory_used());
     said.is_some_and(|all| ordinary_has_when(bytes, all.ullAvailPhys, all.ullAvailPageFile, strained))
 }
 
@@ -120,6 +143,12 @@ mod tests {
         assert_eq!(free_for(1500 * MIB), FREE_MIN);
         assert_eq!(left([4 * GIB, 4 * GIB]), -((4 * GIB / 10) as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+        // Startup reserve holds ~1152 MiB free on a 3644 MiB card until scene RTs land, leaving steady-state and >= 5 GiB untouched.
+        assert_eq!(free_for_at(3644 * MIB, false), STARTUP_RESERVE_MAX);
+        assert_eq!(free_for_at(3644 * MIB, true), 3644 * MIB / 10);
+        assert_eq!(free_for_at(8 * GIB, false), 8 * GIB / 10);
+        assert!(left_at([2600 * MIB, 3644 * MIB], false) < 0);
+        assert!(left_at([2600 * MIB, 3644 * MIB], true) > 0);
     }
 
     #[test]
@@ -132,10 +161,16 @@ mod tests {
         // Still blocks spill when physical RAM or commit is genuinely exhausted.
         assert!(!ordinary_has_for(16 * MIB, 128 * MIB, 8304 * MIB));
         assert!(!ordinary_has_for(16 * MIB, 4 * GIB, 2 * GIB));
-        // When Windows is already evicting VRAM and pagefile commit has >= 4 GiB, allow spill down to 128 MiB free RAM.
+        // When VRAM is strained (already short OR Windows evicting) and pagefile commit has >= 4 GiB,
+        // allow L0 spill even when Windows standby cache leaves only 10-64 MiB of free physical RAM.
+        assert!(is_vram_strained(0, Some([3300 * MIB, 3491 * MIB])));
+        assert!(!is_vram_strained(0, Some([3000 * MIB, 3491 * MIB])));
+        assert!(is_vram_strained(64 * MIB, Some([2000 * MIB, 3491 * MIB])));
         assert!(ordinary_has_when(16 * MIB, 171 * MIB, 9315 * MIB, true));
+        assert!(ordinary_has_when(16 * MIB, 10 * MIB, 9069 * MIB, true));
+        assert!(ordinary_has_when(2 * MIB, 64 * MIB, 9390 * MIB, true));
         assert!(!ordinary_has_when(16 * MIB, 171 * MIB, 9315 * MIB, false));
-        assert!(!ordinary_has_when(16 * MIB, 96 * MIB, 9315 * MIB, true));
+        assert!(!ordinary_has_when(16 * MIB, 10 * MIB, 9069 * MIB, false));
         assert!(!ordinary_has_when(16 * MIB, 171 * MIB, 2 * GIB, true));
     }
 }

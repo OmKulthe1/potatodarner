@@ -190,8 +190,9 @@ struct Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        // Always release save protection and restore trainer switches even on panic/exit.
+        // Always release save protection, drop queued teleport/spawn, and restore trainer switches even on panic/exit.
         if !self.finished {
+            trainer::clear_benchmark_requests();
             system::set_saves_read_only(false);
             trainer::set_switches(self.prior_switches);
             ACTIVE.store(false, Relaxed);
@@ -199,17 +200,61 @@ impl Drop for Run {
     }
 }
 
-fn log_folder() -> PathBuf {
+fn home_folder() -> PathBuf {
     if let Some(home) = std::env::var_os("DARNER_HOME").filter(|s| !s.is_empty()) {
-        return PathBuf::from(home).join("logs");
+        return PathBuf::from(home);
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
-        return PathBuf::from(local).join("darner").join("logs");
+        return PathBuf::from(local).join("darner");
     }
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("logs")))
-        .unwrap_or_else(|| PathBuf::from("logs"))
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn log_folder() -> PathBuf {
+    home_folder().join("logs")
+}
+
+/// Optional shoreline coordinate override at `<home>/beach-bench.txt` (`x y [z]`, `#` comments allowed).
+fn spot_file() -> PathBuf {
+    home_folder().join("beach-bench.txt")
+}
+
+fn parse_spot(text: &str) -> Option<(f32, f32, Option<f32>)> {
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let x: f32 = parts.next()?.parse().ok()?;
+        let y: f32 = parts.next()?.parse().ok()?;
+        let z = parts.next().and_then(|s| s.parse::<f32>().ok());
+        if x.is_finite() && y.is_finite() && z.is_none_or(f32::is_finite) {
+            return Some((x, y, z));
+        }
+        return None;
+    }
+    None
+}
+
+fn resolve_start() -> ((f32, f32, Option<f32>), String) {
+    let file = spot_file();
+    if let Ok(text) = fs::read_to_string(&file)
+        && let Some((x, y, z)) = parse_spot(&text)
+    {
+        let z_text = z.map_or_else(|| "ground".to_owned(), |v| format!("{v:.2}"));
+        return ((x, y, z), format!("Ocean Beach shore override ({}: x={x:.2}, y={y:.2}, z={z_text})", file.display()));
+    }
+    (
+        (START_X, START_Y, Some(START_Z)),
+        format!(
+            "Ocean Beach street corridor (tools/bench-kit/routes/areas.txt x={START_X:.2}..2175.20, y={START_Y:.2}..{END_Y:.2}, street z={START_Z:.2}; put `x y z` in {} to pin exact shoreline sand)",
+            file.display()
+        ),
+    )
 }
 
 fn stamp() -> String {
@@ -242,7 +287,7 @@ fn toggle_switches(enable: bool) {
     }
 }
 
-fn build_header(path: &PathBuf) -> String {
+fn build_header(path: &PathBuf, route: &str) -> String {
     let console = super::base::console::current();
     let gpu = figures::card_name().unwrap_or_else(|| "unknown".to_owned());
     let [[vram_used, vram_budget], _] = figures::memory().unwrap_or([[0, 0], [0, 0]]).map(|pair| pair.map(|x| x >> 20));
@@ -251,7 +296,7 @@ fn build_header(path: &PathBuf) -> String {
         "PotatoDarner Ocean Beach Driving Benchmark\n\
          version: {}\n\
          log: {}\n\
-         route: Ocean Beach (tools/bench-kit/routes/areas.txt x={START_X:.2}..2175.20, y={START_Y:.2}..{END_Y:.2}, street z={START_Z:.2})\n\
+         route: {route}\n\
          warmup_s: {}\n\
          duration_s: {}\n\
          save_protection: read-only (disk save writes and deletes blocked)\n\
@@ -275,12 +320,17 @@ pub(super) fn toggle(s: &mut State) {
         stop(s, "CANCELLED");
         return;
     }
+    if !frames::world_drawn() {
+        s.menu.note = Some("Load into the game world first, then start the benchmark.".to_owned());
+        return;
+    }
     if !system::saves_settle(Duration::from_secs(5)) {
         s.menu.note = Some("Game is still saving. Try again in a moment.".to_owned());
         return;
     }
+    let ((x, y, z), route) = resolve_start();
     let path = log_folder().join(format!("benchmark-ocean-beach-{}.log", stamp()));
-    let writer = match Writer::open(path.clone(), build_header(&path)) {
+    let writer = match Writer::open(path.clone(), build_header(&path, &route)) {
         Ok(w) => w,
         Err(why) => {
             s.menu.note = Some(format!("Benchmark log failed: {why}"));
@@ -290,7 +340,7 @@ pub(super) fn toggle(s: &mut State) {
     let prior_switches = trainer::switches();
     system::set_saves_read_only(true);
     toggle_switches(true);
-    trainer::teleport_to(START_X, START_Y, Some(START_Z));
+    trainer::teleport_to(x, y, z);
     let counted = figures::counted();
     let now = Instant::now();
     *slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Run {
@@ -408,6 +458,7 @@ pub(super) fn tick(s: &mut State) {
 }
 
 fn stop(s: &mut State, status: &'static str) {
+    trainer::clear_benchmark_requests();
     let Some(mut run) = slot().lock().unwrap_or_else(|e| e.into_inner()).take() else {
         ACTIVE.store(false, Relaxed);
         system::set_saves_read_only(false);
@@ -497,5 +548,14 @@ mod tests {
         assert!((s.low_01_fps - 10.0).abs() < 0.01);
         assert!(START_Y < END_Y && START_X > 2100.0);
         assert_eq!(summarize(&[], 0.0).frames, 0);
+    }
+
+    #[test]
+    fn shore_override_parser_handles_comments_and_rejects_bad_coords() {
+        assert_eq!(parse_spot("# Ocean Beach sand\n\n2210.5 120.25 3.5\n"), Some((2210.5, 120.25, Some(3.5))));
+        assert_eq!(parse_spot("2210.5 120.25 # ground z\n"), Some((2210.5, 120.25, None)));
+        assert_eq!(parse_spot("nan 120.0 3.0"), None);
+        assert_eq!(parse_spot("only-one"), None);
+        assert_eq!(parse_spot("# comment only\n"), None);
     }
 }
