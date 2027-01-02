@@ -48,17 +48,17 @@ const MOVES_EMERGENCY: (usize, u64) = (64, 24 << 20);
 const STRAYED_EMERGENCY: u64 = 64 << 20;
 const OVER_EMERGENCY: i64 = -(128 << 20);
 
-fn moves_limit(short: bool, strayed_bytes: u64, left: i64) -> (usize, u64) {
-    if short && (strayed_bytes >= STRAYED_EMERGENCY || left < OVER_EMERGENCY) {
+fn moves_limit(short: bool, strayed_bytes: u64, left: i64, can_spill: bool) -> (usize, u64) {
+    if short && can_spill && (strayed_bytes >= STRAYED_EMERGENCY || left < OVER_EMERGENCY) {
         MOVES_EMERGENCY
     } else {
         MOVES[usize::from(short)]
     }
 }
 
-/// Number of heaps allowed to close simultaneously per kind; widens to 4 only when spilling > 128 MiB over budget.
-fn max_closing_for(beside: bool, left: i64) -> usize {
-    if !beside && left < OVER_EMERGENCY { 4 } else { 1 }
+/// Number of heaps allowed to close simultaneously per kind; widens to 4 only when spilling > 128 MiB over budget and L0 spill has commit headroom.
+fn max_closing_for(beside: bool, left: i64, can_spill: bool) -> usize {
+    if !beside && can_spill && left < OVER_EMERGENCY { 4 } else { 1 }
 }
 
 /// Allows spilling oversized dedicated `DEFAULT` heaps (> 16 MiB) while keeping L0 restores restricted to standard slabs.
@@ -749,6 +749,8 @@ pub(super) struct Card {
     left: AtomicI64,
     /// Free VRAM headroom before spilled textures return to VRAM ([`super::card::comfort_for`]).
     comfort: AtomicI64,
+    /// Cached `limit::ordinary_has(self.heap[1])` refreshed on `budget()` so low-commit runs do not storm moves/tidy.
+    can_spill: AtomicBool,
     room: Mutex<Room>,
     snapshots: Arc<SnapshotPool>,
     jobs: Mutex<Jobs>,
@@ -795,6 +797,7 @@ impl Card {
                 back: Mutex::default(),
                 left: AtomicI64::new(i64::MAX),
                 comfort: AtomicI64::new(COMFORT),
+                can_spill: AtomicBool::new(true),
                 room: Mutex::default(),
                 snapshots: Arc::new(SnapshotPool::default()),
                 jobs: Mutex::default(),
@@ -973,7 +976,7 @@ impl Card {
             }
             let left = self.left.load(Relaxed);
             if let Some(from) = turns(limit::beside(), left, self.heap[kind], self.comfort.load(Relaxed)) {
-                let cap = max_closing_for(from, left);
+                let cap = max_closing_for(from, left, self.can_spill.load(Relaxed));
                 if closing < cap {
                     let room = cap - closing;
                     let mut pick: Vec<(usize, u64)> = heaps
@@ -1044,7 +1047,11 @@ impl Card {
     /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
     /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again.
     pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
-        if self.keep_heaps.load(Relaxed) {
+        self.fetch_back_when(outside, used, room, super::textures::scene_ready());
+    }
+
+    fn fetch_back_when(&self, outside: u64, used: u64, room: u64, scene_ready: bool) {
+        if self.keep_heaps.load(Relaxed) || !scene_ready {
             return;
         }
         let mut back = lock(&self.back);
@@ -1072,7 +1079,7 @@ impl Card {
 
     /// Some of the textures that are to move.
     fn next_moves(&self) -> Vec<Arc<Tex>> {
-        let (most, mut bytes) = moves_limit(self.short.load(Relaxed), super::strayed::bytes(), self.left.load(Relaxed));
+        let (most, mut bytes) = moves_limit(self.short.load(Relaxed), super::strayed::bytes(), self.left.load(Relaxed), self.can_spill.load(Relaxed));
         let mut moves = lock(&self.moves);
         let mut some = Vec::new();
         while some.len() < most
@@ -1117,6 +1124,7 @@ impl Card {
         self.short.store(used + super::card::short_for(room) > room, Relaxed);
         self.comfort.store(super::card::comfort_for(room), Relaxed);
         self.left.store(limit::left_at([used, room], super::textures::scene_ready()), Relaxed);
+        self.can_spill.store(limit::ordinary_has(self.heap[1]), Relaxed);
         Some((room, used))
     }
 
@@ -1820,8 +1828,9 @@ impl Worker {
                 }
             }
         }
-        // (What only tidies up does not get in the way of who stands still; while over budget keep draining up to `FLYING`.)
-        let draining = card.left.load(Relaxed) < 0 && self.flights.len() < FLYING;
+        // (What only tidies up does not get in the way of who stands still; while over budget with commit headroom keep draining up to `FLYING`.)
+        let can_spill = card.can_spill.load(Relaxed);
+        let draining = can_spill && card.left.load(Relaxed) < 0 && self.flights.len() < FLYING;
         if (self.flights.len() < 2 || draining) && card.waited.load(Relaxed) == 0 {
             self.moves(card);
         }
@@ -1835,7 +1844,8 @@ impl Worker {
             card.counts.alive.fetch_sub(1, Relaxed);
             card.counts.alive_bytes.fetch_sub(place.bytes, Relaxed);
         }
-        let emergency_tidy = card.left.load(Relaxed) < OVER_EMERGENCY
+        let emergency_tidy = can_spill
+            && card.left.load(Relaxed) < OVER_EMERGENCY
             && lock(&card.moves).is_empty()
             && self.tidied.is_none_or(|t| t.elapsed() >= Duration::from_millis(32));
         let tidy = emergency_tidy || self.tidied.is_none_or(|t| t.elapsed() >= TIDY);
@@ -2546,16 +2556,19 @@ mod tests {
         let (before, _) = card.memory();
         let (much, room) = (900 << 20, 8 << 30);
         let state = |card: &Card| lock(&card.back).0;
-        // No room; then too little outside; then room, but not for long yet.
-        card.fetch_back(much, room, room);
-        card.fetch_back(OUTSIDE - 1, 0, room);
+        // Before the scene is ready, fetch-back must not start even when outside bytes and room qualify.
+        card.fetch_back_when(much, 0, room, false);
         assert!(matches!(state(&card), Back::No));
-        card.fetch_back(much, 0, room);
-        card.fetch_back(much, 0, room);
+        // No room; then too little outside; then room, but not for long yet.
+        card.fetch_back_when(much, room, room, true);
+        card.fetch_back_when(OUTSIDE - 1, 0, room, true);
+        assert!(matches!(state(&card), Back::No));
+        card.fetch_back_when(much, 0, room, true);
+        card.fetch_back_when(much, 0, room, true);
         assert!(matches!(state(&card), Back::Wanted(_)));
         let long_ago = Instant::now() - STEADY;
         lock(&card.back).0 = Back::Wanted(long_ago);
-        card.fetch_back(much, 0, room);
+        card.fetch_back_when(much, 0, room, true);
         let since = card.moving().expect("they move");
         let (began, mut moved) = (Instant::now(), 0);
         while card.moving().is_some() && began.elapsed() < Duration::from_secs(20) {
@@ -2572,10 +2585,10 @@ mod tests {
         }
         // Something else stays outside: that is no reason to do it again, more than that is.
         lock(&card.back).0 = Back::Over(long_ago, much);
-        card.fetch_back(500 << 20, 0, room);
-        card.fetch_back(500 << 20, 0, room);
+        card.fetch_back_when(500 << 20, 0, room, true);
+        card.fetch_back_when(500 << 20, 0, room, true);
         assert!(matches!(state(&card), Back::No));
-        card.fetch_back(much, 0, room);
+        card.fetch_back_when(much, 0, room, true);
         assert!(matches!(state(&card), Back::Wanted(_)));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
@@ -2681,13 +2694,15 @@ mod tests {
         assert!(!should_prefer_beside(false, 0));
         // Low-VRAM move batch must not double above normal batch limits; emergency batch activates while WDDM is evicting or > 128 MiB over budget.
         assert_eq!(MOVES[1], MOVES[0]);
-        assert_eq!(moves_limit(true, 0, 0), (48, 8 << 20));
-        assert_eq!(moves_limit(false, 128 << 20, -(256 << 20)), (48, 8 << 20));
-        assert_eq!(moves_limit(true, 64 << 20, 0), (64, 24 << 20));
-        assert_eq!(moves_limit(true, 0, -(129 << 20)), (64, 24 << 20));
-        assert_eq!(max_closing_for(false, -(129 << 20)), 4);
-        assert_eq!(max_closing_for(false, 0), 1);
-        assert_eq!(max_closing_for(true, -(256 << 20)), 1);
+        assert_eq!(moves_limit(true, 0, 0, true), (48, 8 << 20));
+        assert_eq!(moves_limit(false, 128 << 20, -(256 << 20), true), (48, 8 << 20));
+        assert_eq!(moves_limit(true, 64 << 20, 0, true), (64, 24 << 20));
+        assert_eq!(moves_limit(true, 0, -(129 << 20), true), (64, 24 << 20));
+        assert_eq!(moves_limit(true, 64 << 20, -(256 << 20), false), (48, 8 << 20));
+        assert_eq!(max_closing_for(false, -(129 << 20), true), 4);
+        assert_eq!(max_closing_for(false, -(129 << 20), false), 1);
+        assert_eq!(max_closing_for(false, 0, true), 1);
+        assert_eq!(max_closing_for(true, -(256 << 20), true), 1);
         // Dedicated oversized DEFAULT heaps (> 16 MiB) can spill to L0; L0 restores stay restricted to standard slabs.
         assert!(heap_movable(false, 32 << 20, 16 << 20));
         assert!(heap_movable(false, 16 << 20, 16 << 20));

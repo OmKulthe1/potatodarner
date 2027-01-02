@@ -451,8 +451,8 @@ pub(crate) struct Views {
     turns: Box<[AtomicU32]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
-    /// Per-slot backoff after vain `OFTEN` waits: `(turn, streak, retry_after)`.
-    backoff: Mutex<HashMap<u32, (u32, u8, Instant)>>,
+    /// Per-slot backoff after vain `OFTEN` waits: `(turn, streak, retry_after, last_streamed_key)`.
+    backoff: Mutex<HashMap<u32, (u32, u8, Instant, Option<(u64, Option<[u32; 10]>)>)>>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
@@ -1494,8 +1494,8 @@ impl Views {
             return;
         }
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
-        // (What came is counted anew: another texture, as a rule.)
-        self.clear_backoff(slot);
+        // Only lift backoff when the slot receives a different texture handle/view description; repeating the same slow texture must keep backing off.
+        self.keep_or_clear_backoff(slot, turn, handle, words);
         self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
         let now = self.files.view(handle, slot, turn, words);
         if matches!(now, Seen::Here { what: None, .. }) {
@@ -1520,7 +1520,34 @@ impl Views {
             return false;
         }
         let turn = self.turns[slot as usize].load(Relaxed);
-        map.get(&slot).is_some_and(|&(t, _, until)| t == turn && now < until)
+        map.get(&slot).is_some_and(|&(t, _, until, _)| t == turn && now < until)
+    }
+
+    fn keep_or_clear_backoff(&self, slot: u32, turn: u32, handle: u64, words: Option<&[u32; 10]>) {
+        let mut map = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let key = (handle, words.copied());
+        match map.get_mut(&slot) {
+            Some(entry) if now < entry.2 => match &entry.3 {
+                None => {
+                    entry.0 = turn;
+                    entry.3 = Some(key);
+                }
+                Some(prev) if *prev == key => {
+                    entry.0 = turn;
+                }
+                Some(_) => {
+                    map.remove(&slot);
+                }
+            },
+            Some(_) => {
+                map.remove(&slot);
+            }
+            None => {}
+        }
     }
 
     fn clear_backoff(&self, slot: u32) {
@@ -1603,9 +1630,9 @@ impl Views {
             if w & OFTEN != 0 {
                 let turn = self.turns[slot as usize].load(Relaxed);
                 let mut map = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
-                let streak = map.get(&slot).filter(|&&(t, _, _)| t == turn).map_or(0, |&(_, s, _)| s.saturating_add(1));
+                let streak = map.get(&slot).filter(|&&(t, _, _, _)| t == turn).map_or(0, |&(_, s, _, _)| s.saturating_add(1));
                 let wait = Duration::from_millis(250u64 << streak.min(4));
-                map.insert(slot, (turn, streak, Instant::now() + wait));
+                map.insert(slot, (turn, streak, Instant::now() + wait, None));
             }
             if n < 12 {
                 tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
@@ -2615,20 +2642,31 @@ mod tests {
         const SLOT: u32 = 77;
         let turn = v.turns[SLOT as usize].fetch_add(1, Relaxed) + 1;
         v.waits[SLOT as usize].store(OFTEN | WRITTEN | COMING, Release);
-        v.backoff.lock().unwrap().insert(SLOT, (turn, 0, Instant::now() + Duration::from_secs(10)));
+        v.backoff.lock().unwrap().insert(SLOT, (turn, 0, Instant::now() + Duration::from_secs(10), None));
         // Neither `waits_for(true)` nor `awaited()` may re-arm `WORTH` while backed off.
         v.waits_for(SLOT, true);
         assert_eq!(v.waits[SLOT as usize].load(Acquire) & WORTH, 0);
         // Simulate `awaited()` condition directly via `backed_off`.
         assert!(v.backed_off(SLOT, Instant::now()));
+        // Repeated arrivals of the same `(handle, words)` in `streamed()` must keep the backoff active instead of resetting it.
+        let turn2 = v.turns[SLOT as usize].fetch_add(1, Relaxed) + 1;
+        v.keep_or_clear_backoff(SLOT, turn2, 0x1234, None);
+        assert!(v.backed_off(SLOT, Instant::now()));
+        let turn3 = v.turns[SLOT as usize].fetch_add(1, Relaxed) + 1;
+        v.keep_or_clear_backoff(SLOT, turn3, 0x1234, None);
+        assert!(v.backed_off(SLOT, Instant::now()));
+        // A genuinely different handle/view clears backoff immediately.
+        let turn4 = v.turns[SLOT as usize].fetch_add(1, Relaxed) + 1;
+        v.keep_or_clear_backoff(SLOT, turn4, 0x5678, None);
+        assert!(!v.backed_off(SLOT, Instant::now()));
         // Once expired, backoff lifts and `WORTH` may be armed again.
-        v.backoff.lock().unwrap().insert(SLOT, (turn, 0, Instant::now() - Duration::from_millis(1)));
+        v.backoff.lock().unwrap().insert(SLOT, (turn4, 0, Instant::now() - Duration::from_millis(1), None));
         assert!(!v.backed_off(SLOT, Instant::now()));
         v.waits_for(SLOT, true);
         assert_ne!(v.waits[SLOT as usize].load(Acquire) & WORTH, 0);
-        // Clearing backoff (e.g., on `streamed()` new texture or `came == true`) allows `WORTH` again.
+        // Clearing backoff (e.g., on `came == true`) allows `WORTH` again.
         v.waits[SLOT as usize].store(OFTEN | WRITTEN | COMING, Release);
-        v.backoff.lock().unwrap().insert(SLOT, (turn, 0, Instant::now() + Duration::from_secs(10)));
+        v.backoff.lock().unwrap().insert(SLOT, (turn4, 0, Instant::now() + Duration::from_secs(10), None));
         v.clear_backoff(SLOT);
         v.waits_for(SLOT, true);
         assert_ne!(v.waits[SLOT as usize].load(Acquire) & WORTH, 0);

@@ -316,18 +316,27 @@ impl Recorder {
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
-        // (Asked now: what the engine was told once may have been for fewer instances.)
-        let sizes = all.sizes(&job.of, &geometries);
-        if !again && sizes[0] > room {
-            return Err("a structure that takes more than its memory".into());
-        }
-        let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
+        // Reuse cached `update_scratch` for non-TOP BLAS refits with matching flags/sum to avoid per-frame PrebuildInfo calls.
+        let (notes, update_scratch) = if again
+            && !top
+            && let Some(b) = before
+            && b.flags == job.of.wanted()
+            && b.update_scratch != 0
+        {
+            (b.update_scratch.max(256).next_multiple_of(256), b.update_scratch)
+        } else {
+            // (Asked now: what the engine was told once may have been for fewer instances.)
+            let sizes = all.sizes(&job.of, &geometries);
+            if !again && sizes[0] > room {
+                return Err("a structure that takes more than its memory".into());
+            }
+            (sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256), sizes[2])
+        };
 
-        // Where everything is, before anything is written down of it.
-        let total_packed: u64 = geometries.iter().map(|g| g.unpacked()[0]).sum();
-        let can_cache = total_packed != 0
-            && job.of.wanted() & ALLOW_UPDATE != 0
-            && !geometries.iter().any(|g| g.unpacked()[0] != 0 && r.space.in_arena(r.space.title_address(g.numbers_at())));
+        // Where everything is, before anything is written down of it. Cache non-arena packed geometries individually so one arena geometry never disables caching for the rest.
+        let g_cacheable = |g: &Geometry| g.unpacked()[0] != 0 && !r.space.in_arena(r.space.title_address(g.numbers_at()));
+        let total_packed: u64 = geometries.iter().filter(|g| g_cacheable(g)).map(|g| g.unpacked()[0]).sum();
+        let can_cache = total_packed != 0 && job.of.wanted() & ALLOW_UPDATE != 0;
         let hit = if again && can_cache { all.unpacked_of(job.to, sum) } else { None };
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
         if top && job.of.count != 0 && instances == 0 {
@@ -336,14 +345,14 @@ impl Recorder {
         let mut places = Vec::with_capacity(geometries.len());
         for g in &geometries {
             let [numbers, corners] = g.bytes();
-            let numbers_at = if g.counts().0 != 0 && !(hit.is_some() && g.packed()) { self.on_card(g.numbers_at(), numbers) } else { 0 };
+            let numbers_at = if g.counts().0 != 0 && !(hit.is_some() && g.packed() && g_cacheable(g)) { self.on_card(g.numbers_at(), numbers) } else { 0 };
             // (What says how to read small corners lies in front of them.)
             let head = if g.small() { SMALL_HEAD } else { 0 };
             let corners_at = match if corners != 0 { self.on_card(g.corners_at() - head, head + corners) } else { 0 } {
                 0 => 0,
                 at => at + head,
             };
-            if numbers != 0 && g.counts().0 != 0 && !(hit.is_some() && g.packed()) && numbers_at == 0 || corners != 0 && corners_at == 0 {
+            if numbers != 0 && g.counts().0 != 0 && !(hit.is_some() && g.packed() && g_cacheable(g)) && numbers_at == 0 || corners != 0 && corners_at == 0 {
                 return Err("a structure whose triangles are nowhere".into());
             }
             places.push([numbers_at, corners_at]);
@@ -361,7 +370,7 @@ impl Recorder {
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
+        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), update_scratch };
         let place = all.built(job.to, is, kept, top);
         // Populate persistent unpacked cache on the first `again == true` update so one-shot meshes never consume the cap.
         let cached = hit.map(|va| (va, true)).or_else(|| if again && can_cache { all.take_unpacked(job.to, sum, total_packed).map(|va| (va, false)) } else { None });
@@ -371,7 +380,7 @@ impl Recorder {
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                if let Some((base, reused)) = cached {
+                if g_cacheable(g) && let Some((base, reused)) = cached {
                     let to = base + cached_offset;
                     cached_offset += numbers;
                     if reused {

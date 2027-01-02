@@ -2,6 +2,7 @@
 //
 //   dxc -T vs_6_6 -E corner -Fo screen_corner.dxil screen.hlsl
 //   dxc -T ps_6_6 -E texel -Fo screen_texel.dxil screen.hlsl
+//   dxc -T ps_6_6 -E over_only -Fo screen_over.dxil screen.hlsl
 //   dxc -T ps_6_6 -E pane -Fo screen_pane.dxil screen.hlsl
 //
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
@@ -132,6 +133,22 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
         c.rgb = c.rgb * (1.0 - i.a) + i.rgb;
     }
     return float4(c.rgb, 1.0);
+}
+
+// Draws only the interface (and ultrawide black bars beside it) over a buffer already copied from `plain`, using premultiplied-alpha blending.
+float4 over_only(float4 pixel : SV_Position) : SV_Target {
+    float2 at = pixel.xy - origin;
+    if (any(at < 0.0) || any(at >= size))
+        discard;
+    if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y)
+        return float4(0.0, 0.0, 0.0, 1.0);
+    Texture2D<float4> laid = ResourceDescriptorHeap[over];
+    float4 i = interface_at(laid, at / size);
+    if (i.a <= 0.0)
+        discard;
+    if (what & OVER_IS_PLAIN)
+        i = brought(i, white);
+    return i;
 }
 
 // A panel of ours over it, texel for texel: from where it begins on, row by row, blue in the lowest byte.

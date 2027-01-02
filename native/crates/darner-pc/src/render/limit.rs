@@ -113,8 +113,8 @@ fn ordinary_has_when(bytes: u64, avail_phys: u64, avail_page: u64, vram_strained
     avail_phys >= PHYS_FLOOR && avail_page >= bytes.saturating_add(OTHERS)
 }
 
-fn is_vram_strained(strayed_bytes: u64, mem: Option<[u64; 2]>) -> bool {
-    strayed_bytes >= (64 << 20) || mem.is_some_and(|[used, room]| used + super::card::short_for(room) > room)
+fn is_vram_strained(strayed_bytes: u64, mem: Option<[u64; 2]>, scene_ready: bool) -> bool {
+    !scene_ready || strayed_bytes >= (64 << 20) || mem.is_some_and(|[used, room]| used + super::card::short_for(room) > room)
 }
 
 /// Whether the PC has so many bytes of its memory for the card, with enough commit left for everybody else.
@@ -125,7 +125,7 @@ pub(super) fn ordinary_has(bytes: u64) -> bool {
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut all) != 0).then_some(all)
     };
-    let strained = is_vram_strained(super::strayed::bytes(), super::card::memory_used());
+    let strained = is_vram_strained(super::strayed::bytes(), super::card::memory_used(), super::textures::scene_ready());
     said.is_some_and(|all| ordinary_has_when(bytes, all.ullAvailPhys, all.ullAvailPageFile, strained))
 }
 
@@ -143,6 +143,8 @@ mod tests {
         assert_eq!(free_for(1500 * MIB), FREE_MIN);
         assert_eq!(left([4 * GIB, 4 * GIB]), -((4 * GIB / 10) as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+        assert!(is_vram_strained(0, Some([0, 4 * GIB]), false));
+        assert!(!is_vram_strained(0, Some([GIB, 4 * GIB]), true));
         // Startup reserve holds ~1152 MiB free on a 3644 MiB card until scene RTs land, leaving steady-state and >= 5 GiB untouched.
         assert_eq!(free_for_at(3644 * MIB, false), STARTUP_RESERVE_MAX);
         assert_eq!(free_for_at(3644 * MIB, true), 3644 * MIB / 10);
@@ -163,9 +165,9 @@ mod tests {
         assert!(!ordinary_has_for(16 * MIB, 4 * GIB, 2 * GIB));
         // When VRAM is strained (already short OR Windows evicting) and pagefile commit has >= 4 GiB,
         // allow L0 spill even when Windows standby cache leaves only 10-64 MiB of free physical RAM.
-        assert!(is_vram_strained(0, Some([3300 * MIB, 3491 * MIB])));
-        assert!(!is_vram_strained(0, Some([3000 * MIB, 3491 * MIB])));
-        assert!(is_vram_strained(64 * MIB, Some([2000 * MIB, 3491 * MIB])));
+        assert!(is_vram_strained(0, Some([3300 * MIB, 3491 * MIB]), true));
+        assert!(!is_vram_strained(0, Some([3000 * MIB, 3491 * MIB]), true));
+        assert!(is_vram_strained(64 * MIB, Some([2000 * MIB, 3491 * MIB]), true));
         assert!(ordinary_has_when(16 * MIB, 171 * MIB, 9315 * MIB, true));
         assert!(ordinary_has_when(16 * MIB, 10 * MIB, 9069 * MIB, true));
         assert!(ordinary_has_when(2 * MIB, 64 * MIB, 9390 * MIB, true));

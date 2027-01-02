@@ -163,6 +163,8 @@ struct Tiles {
     heap: Option<Heap>,
     /// How many of its tiles are dealt out.
     used: u32,
+    /// Monotonic counter incremented each time this heap becomes empty, so `heaps_go` skips stale queue entries in O(1).
+    empty_seq: u32,
     /// For each tile the places in the windows it was mapped to; some show another one by now. None for a heap that is somebody's as a whole:
     /// that stays for good.
     shows: Vec<Vec<Place>>,
@@ -170,10 +172,10 @@ struct Tiles {
 
 impl Tiles {
     fn whole(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: Vec::new() }
+        Tiles { heap: Some(heap), used: 0, empty_seq: 0, shows: Vec::new() }
     }
     fn dealt(heap: Heap, heap_bytes: u64) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (heap_bytes / GRANULE) as usize] }
+        Tiles { heap: Some(heap), used: 0, empty_seq: 0, shows: vec![Vec::new(); (heap_bytes / GRANULE) as usize] }
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -222,8 +224,8 @@ struct Backing {
     heaps: Vec<Tiles>,
     /// Numbers of heaps that are gone.
     vacant: BTreeSet<u32>,
-    /// Heaps whose last granule went, in which frame and when.
-    empty: VecDeque<(u64, u32, Instant)>,
+    /// Heaps whose last granule went, in which frame, when, and the heap's `empty_seq`.
+    empty: VecDeque<(u64, u32, Instant, u32)>,
     /// Heaps nothing leads to any more once the queue has come so far.
     gone: VecDeque<(u64, Heap)>,
     /// What each place in the windows shows that was ever mapped: heap and tile.
@@ -1392,7 +1394,9 @@ impl Space {
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
                 if heap.used == 0 {
-                    b.empty.push_back((now, tile.0, Instant::now()));
+                    heap.empty_seq = heap.empty_seq.wrapping_add(1);
+                    let seq = heap.empty_seq;
+                    b.empty.push_back((now, tile.0, Instant::now(), seq));
                 }
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, 0);
@@ -1454,9 +1458,15 @@ impl Space {
         };
         self.let_heaps_go(gone);
         if more {
-            let heap = self.heap_to_deal()?;
-            self.counts.ahead.fetch_add(1, Relaxed);
-            Self::deal(&mut self.lock(), heap, self.heap_bytes);
+            for _ in 0..4 {
+                let heap = self.heap_to_deal()?;
+                self.counts.ahead.fetch_add(1, Relaxed);
+                let mut b = self.lock();
+                Self::deal(&mut b, heap, self.heap_bytes);
+                if b.free.len() >= low_for(card::small_vram(), card::short()) {
+                    break;
+                }
+            }
         }
         Ok(true)
     }
@@ -1492,17 +1502,18 @@ impl Space {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         // (Counted once: there are thousands of heaps, and hundreds can run empty in one frame.)
         let mut empty = None;
-        while let Some(&(since, n, at)) = b.empty.front()
+        while let Some(&(since, n, at, seq)) = b.empty.front()
             && (since + KEPT <= now || card::is_done_with(at))
         {
             b.empty.pop_front();
-            // (Used again since: if it ran empty again, that is written down behind this one.)
-            if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
+            // (Used again since: if it ran empty again, that is written down behind this one with a newer `empty_seq`.)
+            let heap = &b.heaps[n as usize];
+            if !idle(heap) || heap.empty_seq != seq {
                 continue;
             }
             let empty = empty.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
             if excess_heaps_for(*empty, card::small_vram(), card::short()) == 0 {
-                spared.push((now, n, Instant::now()));
+                spared.push((now, n, Instant::now(), seq));
                 continue;
             }
             *empty -= 1;

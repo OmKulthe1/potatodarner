@@ -140,7 +140,7 @@ impl Watch {
 pub(crate) type Unsaid = (usize, usize, usize);
 
 /// Whether what the engine never said is looked for.
-fn checked() -> bool {
+pub(super) fn checked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DARNER_PC_RENDER_CACHED_CHECK").is_ok_and(|v| v.trim() == "1"))
 }

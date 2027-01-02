@@ -266,6 +266,8 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+    /// Cached `UpdateScratchDataSizeInBytes` so BLAS refits skip `GetRaytracingAccelerationStructurePrebuildInfo`.
+    pub(super) update_scratch: u64,
 }
 
 /// Persistent unpacked index buffer cached in `Rays::pool` for an `ALLOW_UPDATE` BLAS.
@@ -447,16 +449,13 @@ pub(super) fn barrier_uav(list: &ID3D12GraphicsCommandList7) {
     unsafe { list.Barrier(&[group]) };
 }
 
-/// Buffer copies of postbuild sizes finish before subsequent reads.
+/// Buffer copies of 8-byte postbuild sizes into `r.space` (read on the CPU several frames later) finish before subsequent copies.
 pub(super) fn barrier_after_copy(list: &ID3D12GraphicsCommandList7) {
     let b = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_COPY,
-        SyncAfter: D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_ALL_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
         AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE
-            | D3D12_BARRIER_ACCESS_COPY_DEST
-            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
     };
     let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b } };
     // SAFETY: a list of the caller's; the barrier lives for the call.
@@ -886,14 +885,16 @@ impl Rays {
     }
 
     fn take_unpacked_with_cap(&self, address: u64, sum: u64, bytes: u64, cap: u64, short: bool) -> Option<u64> {
-        if bytes == 0 || short || bytes > cap / 4 || !self.holds(address) {
+        // Under VRAM pressure keep a halved cap (e.g. 4 MiB on 4 GB cards) instead of disabling caching entirely.
+        let eff_cap = if short { cap / 2 } else { cap };
+        if bytes == 0 || eff_cap == 0 || bytes > eff_cap / 4 || !self.holds(address) {
             return None;
         }
         let at = address - self.structures.va;
         let now = self.frame.load(Relaxed);
         let mut taken = self.taken();
         let t = taken.get_mut(&at)?;
-        self.unpacked_bytes.fetch_update(Relaxed, Relaxed, |have| have.checked_add(bytes).filter(|&next| next <= cap)).ok()?;
+        self.unpacked_bytes.fetch_update(Relaxed, Relaxed, |have| have.checked_add(bytes).filter(|&next| next <= eff_cap)).ok()?;
         let Ok(place) = self.pool.take(bytes) else {
             self.unpacked_bytes.fetch_sub(bytes, Relaxed);
             return None;

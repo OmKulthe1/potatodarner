@@ -148,6 +148,10 @@ impl Kept {
 
     /// A frame ended: some copies nobody uses any more go, and one is looked at again.
     pub(crate) fn frame(&self) {
+        self.frame_with_check(super::cached::checked());
+    }
+
+    fn frame_with_check(&self, check: bool) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut shard = locked(&self.shards[now as usize % SHARDS]);
         let mut gone = Vec::new();
@@ -158,7 +162,7 @@ impl Kept {
             }
             stays
         });
-        if !shard.is_empty() {
+        if check && !shard.is_empty() {
             let which = now as usize / SHARDS % shard.len();
             if let Some((&(address, size), c)) = shard.iter_mut().nth(which) {
                 self.look(address, size, c);
@@ -294,11 +298,16 @@ mod tests {
         write(address + 188, 6, 1);
         assert_eq!((get(192), words(first.0), kept.numbers()), (Some(first), (5, 6), (1, 1, 0)));
         assert!(get(64).is_some_and(|c| c.0 != first.0) && kept.numbers() == (2, 1, 0));
-        // What changes behind the engine's back is found by looking, and put right.
+        // What changes behind the engine's back is skipped by default and found when checking is enabled.
         // SAFETY: mapped memory of the card's.
         unsafe { space.pointer(address).unwrap().cast::<u32>().write_unaligned(9) };
         for _ in 0..8 * SHARDS {
-            kept.frame();
+            kept.frame_with_check(false);
+            assert!(get(192).is_some());
+        }
+        assert_eq!((words(first.0), kept.numbers().2), ((5, 6), 0));
+        for _ in 0..8 * SHARDS {
+            kept.frame_with_check(true);
             assert!(get(192).is_some());
         }
         assert_eq!((words(first.0), kept.numbers().2 >= 1), ((9, 6), true));

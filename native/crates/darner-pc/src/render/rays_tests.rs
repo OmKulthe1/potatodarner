@@ -76,7 +76,7 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, update_scratch: 256 };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.as_ref().unwrap().cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
@@ -327,9 +327,15 @@ fn unpacked_index_cache_enforces_cap_and_frame_delayed_release() {
 
     let a = r.take(4096).unwrap();
     let b = r.take(4096).unwrap();
-    // Single allocation > cap / 4 is rejected, and `short` skips new insertions.
-    assert!(r.take_unpacked_with_cap(a, 11, 512, 1024, false).is_none());
-    assert!(r.take_unpacked_with_cap(a, 11, 256, 1024, true).is_none());
+    // Single allocation > cap / 4 is rejected, and `short` halves the effective cap (so 256 B > 512 / 4 is rejected).
+    let s = r.take(4096).unwrap();
+    assert!(r.take_unpacked_with_cap(s, 11, 512, 1024, false).is_none());
+    assert!(r.take_unpacked_with_cap(s, 11, 256, 1024, true).is_none());
+    assert!(r.take_unpacked_with_cap(s, 11, 128, 1024, true).is_some());
+    assert!(r.given_back(s, ""));
+    for _ in 0..=super::super::field::FRAMES {
+        r.frame();
+    }
     // Fill four 256-byte slots under a 1024-byte cap; a fifth fails until frame delay expires.
     let va_a = r.take_unpacked_with_cap(a, 11, 256, 1024, false).expect("slot a");
     assert_eq!(r.unpacked_of(a, 11), Some(va_a));

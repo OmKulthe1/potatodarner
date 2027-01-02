@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_TIME_CRITICAL};
 
 use crate::{Sound, lock};
 
@@ -127,12 +127,13 @@ impl Sound {
                 tracing::error!("sound: thread {n} of {count} did not begin: {e}");
             }
         }
-        tracing::info!("sound: {count} threads decode, at the mixer's priority");
+        tracing::info!("sound: {count} threads decode (TIME_CRITICAL for reverb/voice, ABOVE_NORMAL for bulk packets)");
     }
 
     fn run(&self) {
-        // SAFETY: the thread's own handle and a priority there is.
-        if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } {
+        // Run bulk Opus packet decoding at ABOVE_NORMAL so bursts cannot preempt lighting or the D3D driver; keep `Job::Block` and `Job::Voice` at TIME_CRITICAL so mixer rings stay fed.
+        // SAFETY: the thread's own handle and a valid priority class.
+        if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } {
             tracing::warn!("sound: a decoding thread keeps the usual priority: {e}");
         }
         lock(&self.crew.orders).awake += 1;
@@ -143,6 +144,19 @@ impl Sound {
 
     /// Does what there is to do where `job` says.
     pub fn work(&self, job: Job) {
+        thread_local! {
+            static CRITICAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let want_critical = !matches!(job, Job::Packet(_));
+        CRITICAL.with(|is_critical| {
+            if is_critical.get() != want_critical {
+                let prio = if want_critical { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_ABOVE_NORMAL };
+                // SAFETY: the thread's own handle and a valid priority class.
+                if unsafe { SetThreadPriority(GetCurrentThread(), prio) }.is_ok() {
+                    is_critical.set(want_critical);
+                }
+            }
+        });
         let done = catch_unwind(AssertUnwindSafe(|| match job {
             Job::Block(at) => self.compute_block(at),
             Job::Voice(at) => self.decode_voice(at),

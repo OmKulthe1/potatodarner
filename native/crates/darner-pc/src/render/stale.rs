@@ -122,10 +122,10 @@ pub(super) struct Lies {
 /// All others may be read without being written: maps of shadows and of the world are.
 pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
     let small_short = super::card::small_vram() && super::card::short();
-    over_with_limits(all, now, old_for(small_short), old_picture_for(small_short))
+    over_with_limits(all, now, old_for(small_short), old_picture_for(small_short), small_short)
 }
 
-fn over_with_limits(all: &[Lies], now: u32, old: u32, old_picture: u32) -> Vec<bool> {
+fn over_with_limits(all: &[Lies], now: u32, old: u32, old_picture: u32, demote_oversized: bool) -> Vec<bool> {
     let mut sizes: Vec<([u64; 2], usize)> = Vec::new();
     for l in all.iter().filter(|l| l.size[0] >= WIDE && l.size[0] != l.size[1] && now.saturating_sub(l.last) < LATELY) {
         match sizes.iter_mut().find(|(size, _)| *size == rounded(l.size)) {
@@ -133,7 +133,19 @@ fn over_with_limits(all: &[Lies], now: u32, old: u32, old_picture: u32) -> Vec<b
             None => sizes.push((rounded(l.size), 1)),
         }
     }
-    let picture = |l: &Lies| l.size[0] != l.size[1] && sizes.iter().any(|&(size, n)| size == rounded(l.size) && n >= PICTURES);
+    let active_max_area = if demote_oversized {
+        sizes.iter().filter(|&(_, n)| *n >= PICTURES).map(|&(s, _)| s[0].saturating_mul(s[1])).max()
+    } else {
+        None
+    };
+    let picture = |l: &Lies| {
+        if l.size[0] == l.size[1] {
+            return false;
+        }
+        let r = rounded(l.size);
+        sizes.iter().any(|&(size, n)| size == r && n >= PICTURES)
+            || active_max_area.is_some_and(|area| l.size[0] >= WIDE && l.size[0].saturating_mul(l.size[1]) >= area.saturating_mul(2))
+    };
     let over = |l: &Lies| l.at != 0 && all.iter().any(|o| o.last > l.last && o.at != 0 && o.at < l.at.saturating_add(l.bytes) && l.at < o.at.saturating_add(o.bytes));
     all.iter().map(|l| (now.saturating_sub(l.last) >= old_picture && picture(l)) || (is_old_for(l.last, now, old) && over(l))).collect()
 }
@@ -229,7 +241,14 @@ mod tests {
         let half_720p = [428, 240];
         let mut all = vec![lies(0, half_720p, 1); PICTURES];
         all.push(lies(0, half_720p, OLD_PICTURE / 2));
-        assert!(!over_with_limits(&all, NOW_IS, OLD, OLD_PICTURE)[PICTURES]);
-        assert!(over_with_limits(&all, NOW_IS, OLD / 2, OLD_PICTURE / 2)[PICTURES]);
+        assert!(!over_with_limits(&all, NOW_IS, OLD, OLD_PICTURE, false)[PICTURES]);
+        assert!(over_with_limits(&all, NOW_IS, OLD / 2, OLD_PICTURE / 2, true)[PICTURES]);
+        // Oversized unused 4K non-square targets (e.g. 4x 3840x2160 left behind on a 720p display) demote when `demote_oversized` is set, while square maps stay.
+        let mut mixed = vec![lies(0, [1280, 720], 1); PICTURES];
+        mixed.push(lies(0, [3840, 2160], OLD_PICTURE / 2));
+        mixed.push(lies(0, [3840, 2160], 1));
+        mixed.push(lies(0, [2048, 2048], OLD_PICTURE / 2));
+        assert_eq!(&over_with_limits(&mixed, NOW_IS, OLD, OLD_PICTURE, false)[PICTURES..], &[false, false, false]);
+        assert_eq!(&over_with_limits(&mixed, NOW_IS, OLD / 2, OLD_PICTURE / 2, true)[PICTURES..], &[true, false, false]);
     }
 }

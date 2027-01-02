@@ -125,6 +125,21 @@ All low-memory optimizations scale automatically from detected GPU VRAM budget a
   - Halves `stale.rs` dead-target demotion windows (`OLD_PICTURE 1200 → 600`, `OLD 3600 → 1800`) on `small_vram() && short()`.
   - Widens `< 10 GiB` `comfort_for` to `4%` (`[96, 256] MiB`), drops freed DEFAULT heaps before crediting `left` (capped at `0`), rate-limits `l0_skipped` warnings, clarifies `on card` vs `total incl. beside` in `files:` logs, drops redundant frame-end `after_visit()` in `rows_in_place()`, and skips back-to-back double `SYNC_ALL` barriers between `Tracker::leave()`+`emit()` and `Tracker::enter()`.
 
+### 9. Present, RT, PSO, Streaming & Audio Threading Optimizations (`v0.2.0`)
+- **Single HDR/PQ present pass with frame generation + UI overlay** (`screen.hlsl`, `screen_over.dxil`, `screen.rs`): replaces the duplicate full-screen `TEXEL` draw with `CopyResource(buffer, plain)` followed by a premultiplied-alpha `over_only` draw that discards transparent overlay pixels (while preserving panel state and input region tracking).
+- **Zero NVIDIA PSO eviction freezes** (`pipelines.rs`): restricts `ram_pressured()` cap shrinking to Radeon (`ram_pressured_for`), eliminating internal-pool PSO thrash on NVIDIA during long sessions (`6,416 → 0` evictions, `4,972 ms` max freeze removed).
+- **RT PrebuildInfo caching, unpacked-index reuse & scoped copy barrier** (`rays.rs`, `structures.rs`): caches `UpdateScratchDataSizeInBytes` in `Built` to skip repeated PrebuildInfo queries on matching BLAS refits (`1.323 → 0.679` calls per build), narrows `rays::barrier_after_copy` to `COPY → COPY`, decouples packed-index caching per geometry, and retains half the unpacked-index cache cap (`4 MiB` on 4 GB cards) under `short()` (`0.1% → 71.6%` reuse).
+- **Commit-aware move gating & startup spill fixes** (`files_card.rs`, `limit.rs`): caches `can_spill` on `Card` to gate emergency move batches, multi-heap closes, `draining`, and `32 ms` emergency `tidy()`; guards `fetch_back()` behind `textures::scene_ready()`; and marks pre-ready startup as VRAM-strained when free commit is healthy (`0` spill skips).
+- **Oversized dead render-target demotion** (`stale.rs`): demotes unused non-square targets `>= 2×` the largest active picture size to `MINIMUM` residency priority after `old_picture` under `small_vram() && short()`.
+- **O(1) empty-heap checks & multi-heap refill** (`space.rs`): adds `Tiles::empty_seq` to remove O(N²) `b.empty` scans under `space.backing` and lets `round()` deal up to 4 heaps per wakeup until `free >= low`.
+- **Streamed view backoff fix** (`views.rs`): adds `keep_or_clear_backoff` so repeated arrivals of the same `(handle, words)` preserve active backoff instead of resetting it on every frame (`51.3 ms → 18.0 ms` max wait).
+- **Bulk Opus audio priority isolation** (`darner-sound/src/crew.rs`): runs bulk `Job::Packet` Opus decoding at `THREAD_PRIORITY_ABOVE_NORMAL` so heavy bursts cannot preempt lighting or the D3D driver, while keeping `Job::Block` (reverb) and `Job::Voice` at `THREAD_PRIORITY_TIME_CRITICAL` so mixer rings stay fed.
+- **Default-off slow PCIe constant verification** (`cached.rs`, `kept.rs`): gates `Kept::look()` readbacks behind the existing `DARNER_PC_RENDER_CACHED_CHECK=1` switch (no new env vars).
+- **Measured on the same RTX 3050 Ti Laptop (4 GB VRAM, 16 GB RAM, `series-s`, `1280×720`, DLSS Quality `0.667`, XeSS FG 2×):**
+  - Ocean Beach benchmark (`v0.1.5` vs `v0.2.0` candidate): `16.17 → 17.18` avg FPS (`+6.2%`), `p50` `61.70 → 57.17 ms` (`-7.3%`), `min` `49.93 → 32.29 ms`, while rendering `+5.9%` more draws/frame (`5,133 → 5,438`).
+  - Gameplay `render::frames`: `18.33 → 20.27` avg FPS (`+10.6%`, median `18.10 → 19.50`).
+  - `0` errors, `0` PSO evictions, `0` `L0 spill skipped` warnings, `0` startup `fetch_back`, `0` late reverb blocks.
+
 ## Documentation
 
 | Guide | What it covers |

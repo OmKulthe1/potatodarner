@@ -179,11 +179,15 @@ pub(crate) fn kept_here() -> usize {
 }
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
-/// Only commit exhaustion pressures PSOs: NVIDIA's driver pools freed PSO memory internally and does not return physical RAM to Windows.
+/// Only commit exhaustion pressures PSOs on Radeon: NVIDIA's driver pools freed PSO memory internally and does not return it to Windows, so shrinking the cap causes rebuild freezes.
 const LOW_FREE_COMMIT: u64 = 2 << 30;
 
+fn ram_pressured_for(is_radeon: bool, avail_page: u64) -> bool {
+    is_radeon && avail_page < LOW_FREE_COMMIT
+}
+
 fn ram_pressured() -> bool {
-    super::card::system_memory().is_some_and(|(_, avail_page, _)| avail_page < LOW_FREE_COMMIT)
+    super::card::system_memory().is_some_and(|(_, avail_page, _)| ram_pressured_for(super::card::radeon().is_some(), avail_page))
 }
 
 /// How many idle pipeline states to release this turn (0 when within cap and commit headroom is healthy).
@@ -2729,5 +2733,8 @@ pub(crate) mod tests {
         assert_eq!(evict_goal(3000, 4096, true, true), 440);
         assert_eq!(evict_goal(2560, 4096, true, true), 0);
         assert_eq!(evict_goal(7000, 8192, true, false), 856);
+        assert!(!ram_pressured_for(false, 512 << 20));
+        assert!(ram_pressured_for(true, 512 << 20));
+        assert!(!ram_pressured_for(true, LOW_FREE_COMMIT));
     }
 }

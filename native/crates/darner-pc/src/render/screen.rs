@@ -44,6 +44,7 @@ const BUFFERS: u32 = 3;
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
+const OVER: &[u8] = include_bytes!("../../shaders/screen_over.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
@@ -357,20 +358,28 @@ impl State {
                 self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
             };
             let under = || Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright };
-            if let Some((plain, view)) = &plain {
+            if let Some((plain, plain_view)) = &plain {
                 let laid = Laid { under: under(), over: None, white: chain.white };
                 target(&list, plain, true);
-                self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid, false)?;
-                target(&list, plain, false);
+                self.pass.draw(&self.device, &list, n as u32, *plain_view, canvas, picture_is, shown, &laid, false)?;
+                let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+                self::turn(&list, plain, Use::Target.api(), Use::CopiedFrom.api());
+                barrier(&list, buffer, Use::Shown, Use::CopiedTo);
+                list.CopyResource(buffer, plain);
+                self::turn(&list, plain, Use::CopiedFrom.api(), home);
+                barrier(&list, buffer, Use::CopiedTo, Use::Target);
                 flight.keeps.push(Box::new(plain.clone()));
+                let over_part = over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright });
+                self.pass.draw_over(&self.device, &list, n as u32, *view, canvas, shown, over_part.as_ref(), chain.white, !panes.is_empty())?;
+            } else {
+                barrier(&list, buffer, Use::Shown, Use::Target);
+                let laid = Laid {
+                    under: under(),
+                    over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
+                    white: chain.white,
+                };
+                self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid, true)?;
             }
-            barrier(&list, buffer, Use::Shown, Use::Target);
-            let laid = Laid {
-                under: under(),
-                over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
-                white: chain.white,
-            };
-            self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid, true)?;
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, air.fence.GetCompletedValue());
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white));
@@ -563,6 +572,7 @@ enum Use {
     Shown,
     Target,
     CopiedFrom,
+    CopiedTo,
 }
 
 impl Use {
@@ -571,6 +581,7 @@ impl Use {
             Use::Shown => (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_PRESENT),
             Use::Target => (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
             Use::CopiedFrom => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+            Use::CopiedTo => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST),
         }
     }
 }
@@ -1129,12 +1140,19 @@ struct Laid<'a> {
     white: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PassKind {
+    Texel,
+    Over,
+    Pane,
+}
+
 struct Pass {
     signature: ID3D12RootSignature,
     /// Two views for each list.
     views: ID3D12DescriptorHeap,
-    /// The pipelines for each format of a window: for the pictures, for a panel (true).
-    made: Vec<((DXGI_FORMAT, bool), ID3D12PipelineState)>,
+    /// The pipelines for each format of a window and pass kind.
+    made: Vec<((DXGI_FORMAT, PassKind), ID3D12PipelineState)>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
 }
@@ -1196,15 +1214,20 @@ impl Pass {
         }
     }
 
-    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, pane: bool) -> Result<ID3D12PipelineState, String> {
-        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, pane)) {
+    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, kind: PassKind) -> Result<ID3D12PipelineState, String> {
+        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, kind)) {
             return Ok(p.clone());
         }
         let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
+        let ps = match kind {
+            PassKind::Texel => TEXEL,
+            PassKind::Over => OVER,
+            PassKind::Pane => PANE,
+        };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(self.signature.clone())),
             VS: code(CORNER),
-            PS: code(if pane { PANE } else { TEXEL }),
+            PS: code(ps),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -1215,8 +1238,8 @@ impl Pass {
         desc.RTVFormats[0] = format;
         let blend = &mut desc.BlendState.RenderTarget[0];
         blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-        if pane {
-            // (Its colours are multiplied by how much it covers.)
+        if !matches!(kind, PassKind::Texel) {
+            // (Colours are premultiplied by alpha.)
             blend.BlendEnable = true.into();
             (blend.SrcBlend, blend.DestBlend, blend.BlendOp) = (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD);
             (blend.SrcBlendAlpha, blend.DestBlendAlpha, blend.BlendOpAlpha) = (D3D12_BLEND_ZERO, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD);
@@ -1226,7 +1249,7 @@ impl Pass {
         // SAFETY: the reference it took above, once.
         unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
         let made = made.map_err(err("the present's pipeline"))?;
-        self.made.push(((format, pane), made.clone()));
+        self.made.push(((format, kind), made.clone()));
         Ok(made)
     }
 
@@ -1243,7 +1266,7 @@ impl Pass {
         sheet: u64,
         white: f32,
     ) -> Result<(), String> {
-        let pipeline = self.pipeline(device, format, true)?;
+        let pipeline = self.pipeline(device, format, PassKind::Pane)?;
         let ([x, y], [width, height]) = (pane.at, pane.size);
         let constants = [x, y, width, height, white.to_bits()];
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
@@ -1279,7 +1302,7 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
-        let pipeline = self.pipeline(device, format, false)?;
+        let pipeline = self.pipeline(device, format, PassKind::Texel)?;
         let slot = 2 * (n % IN_THE_AIR as u32);
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
@@ -1344,6 +1367,84 @@ impl Pass {
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
             list.RSSetScissorRects(&[RECT { right: canvas.size[0] as i32, bottom: canvas.size[1] as i32, ..Default::default() }]);
             list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Blends only the interface (and sets up state for subsequent [`Self::lay`] calls) over a target already copied from `plain`.
+    ///
+    /// # Safety
+    /// An open list; `over` (when present) lies as the renderer leaves it (`layouts.rs`) and lives until the list has run.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_over(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        n: u32,
+        target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        canvas: Canvas,
+        format: DXGI_FORMAT,
+        over: Option<&Part>,
+        white: f32,
+        has_panes: bool,
+    ) -> Result<(), String> {
+        const COVERED: u32 = 1;
+        const OVER_IS_PLAIN: u32 = 4;
+        // SAFETY: the caller's; the descriptor slot belongs exclusively to list `n`.
+        unsafe {
+            let wanted = (self.wanted)();
+            let size = canvas.picture;
+            let own = over.map_or(size, |over| {
+                let desc = over.texture.GetDesc();
+                [desc.Width as u32, desc.Height]
+            });
+            let places = wanted.places(size, own);
+            if over.is_some() && crate::engine::budget::wide() {
+                static FIRST_OVERLAY: std::sync::Once = std::sync::Once::new();
+                FIRST_OVERLAY.call_once(|| {
+                    tracing::info!("Ultrawide: actual output {}x{} interface {}x{} fit={}", size[0], size[1], own[0], own[1], places[0]);
+                });
+            }
+            darner_input::interface_at(canvas.interface(places[0]));
+            if over.is_none() && !has_panes {
+                return Ok(());
+            }
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetGraphicsRootSignature(&self.signature);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
+            list.RSSetScissorRects(&[RECT { right: canvas.size[0] as i32, bottom: canvas.size[1] as i32, ..Default::default() }]);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            let Some(over) = over else { return Ok(()) };
+            let pipeline = self.pipeline(device, format, PassKind::Over)?;
+            let slot = 2 * (n % IN_THE_AIR as u32);
+            let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: over.format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + step * (slot as usize + 1) };
+            device.CreateShaderResourceView(over.texture, Some(&desc), at);
+            let bright = white > 0.0;
+            let what = COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
+            let [fit, radar, edge] = places.map(f32::to_bits);
+            let [left, top] = canvas.at.map(|v| (v as f32).to_bits());
+            let beside = if places[0] < 1.0 { canvas::beside() } else { 0.0 };
+            let [width, height] = size.map(|v| (v as f32).to_bits());
+            #[rustfmt::skip]
+            let constants = [
+                slot, slot + 1, what, white.to_bits(),
+                width, height, wanted.times().to_bits(), fit,
+                radar, edge, left, top,
+                1.0f32.to_bits(), beside.to_bits(), 0, 0,
+                0, 0, 0,
+            ];
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.DrawInstanced(3, 1, 0, 0);
         }
         Ok(())
